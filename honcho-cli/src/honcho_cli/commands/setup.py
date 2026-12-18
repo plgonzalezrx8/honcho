@@ -16,6 +16,7 @@ from honcho import (
     AuthenticationError,
     ConnectionError as HonchoConnectionError,
     Honcho,
+    NotFoundError,
     TimeoutError as HonchoTimeoutError,
 )
 from rich.console import Console
@@ -29,6 +30,7 @@ from honcho_cli.config import (
     DEFAULT_BASE_URL,
     CLIConfig,
     OAuthTokens,
+    identity_headers,
 )
 from honcho_cli.output import print_error, print_result, set_json_mode, use_json
 
@@ -70,7 +72,8 @@ def _test_connection(base_url: str, api_key: str) -> tuple[bool, str]:
     substrings of error messages — robust to SDK message changes and locale.
     """
     try:
-        list(Honcho(base_url=base_url, api_key=api_key).workspaces())
+        client = Honcho(base_url=base_url, api_key=api_key, default_headers=identity_headers())
+        list(client.workspaces())
         return True, "OK"
     except AuthenticationError:
         return False, "Unauthorized — check your API key"
@@ -82,6 +85,24 @@ def _test_connection(base_url: str, api_key: str) -> tuple[bool, str]:
         return False, f"API error ({e.status}): {e}"
     except Exception as e:
         return False, str(e)
+
+
+def _experimental_features(base_url: str, api_key: str) -> str:
+    """The server's experimental features that are on, for `doctor` to show.
+
+    Informational: a server without the listing (before it existed) or an
+    error reading it never fails `doctor`.
+    """
+    try:
+        client = Honcho(base_url=base_url, api_key=api_key, default_headers=identity_headers())
+        if not hasattr(client, "experimental_features"):
+            return "not readable with this honcho-ai SDK version; upgrade it to see them"
+        on = [f.name for f in client.experimental_features() if f.enabled]
+    except NotFoundError:
+        return "not reported by this server"
+    except Exception as e:
+        return f"couldn't read them (non-critical): {e}"
+    return f"{', '.join(on)} on" if on else "none on"
 
 
 def _pick(flag_val: str | None, file_val: str) -> str:
@@ -332,6 +353,8 @@ def _check_connection(base_url: str, api_key: str) -> None:
 
 def _auth_mode_detail(config: CLIConfig) -> str:
     """Human summary of which credential the CLI will use."""
+    if config.api_key_from_env:
+        return "API key (HONCHO_API_KEY)"
     tokens = config.usable_oauth()
     if tokens is not None:
         if tokens.access_valid():
@@ -382,7 +405,10 @@ def doctor(
     _add("Credentials configured", bool(key), _auth_mode_detail(config))
 
     if config.base_url and key:
-        _add("API connectivity", *_test_connection(config.base_url, key))
+        connected, detail = _test_connection(config.base_url, key)
+        _add("API connectivity", connected, detail)
+        if connected:
+            _add("Experimental features", True, _experimental_features(config.base_url, key))
     else:
         _add("API connectivity", False, "skipped — no base_url or credentials")
 
@@ -392,7 +418,12 @@ def doctor(
         try:
 
 
-            client = Honcho(base_url=config.base_url, api_key=key, workspace_id=config.workspace_id)
+            client = Honcho(
+                base_url=config.base_url,
+                api_key=key,
+                workspace_id=config.workspace_id,
+                default_headers=identity_headers(),
+            )
             client.get_configuration()
             ws_ok = True
             _add("Workspace reachable", True, config.workspace_id)

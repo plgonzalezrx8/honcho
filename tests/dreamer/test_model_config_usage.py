@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -66,6 +67,7 @@ def test_induction_specialist_cannot_update_peer_card() -> None:
 
     tool_names = {t["name"] for t in specialist.get_tools()}
     assert "update_peer_card" not in tool_names
+    assert "edit_peer_card" not in tool_names
     # Sanity: induction still has the discovery and create tools it actually needs.
     assert "create_observations_inductive" in tool_names
     assert "search_memory" in tool_names
@@ -76,15 +78,36 @@ def test_deduction_specialist_can_update_peer_card() -> None:
     assert specialist.can_update_peer_card is True
 
     tool_names = {t["name"] for t in specialist.get_tools(peer_card_enabled=True)}
-    assert "update_peer_card" in tool_names
+    assert {"update_peer_card", "edit_peer_card"} <= tool_names
 
     disabled_names = {t["name"] for t in specialist.get_tools(peer_card_enabled=False)}
-    assert "update_peer_card" not in disabled_names
+    assert not disabled_names & {"update_peer_card", "edit_peer_card"}
+
+
+def test_deduction_prompt_asks_for_card_upkeep_with_edits() -> None:
+    """Deduction is told to keep the card current, and to do it entry by entry."""
+    specialist = DeductionSpecialist()
+    prompt = specialist.build_system_prompt("alice", peer_card_enabled=True)
+    assert "Peer Card Upkeep" in prompt
+    assert "including when the card is long or full" in prompt
+    assert "edit_peer_card" in prompt
+
+    user = specialist.build_user_prompt(
+        "alice", None, peer_card=["IDENTITY: Name: Alice"], peer_card_enabled=True
+    )
+    assert "## CURRENT PEER CARD (1 of 40 entries)" in user
+    assert "4. Durable facts the peer card lacks" in user
+    assert "send the full deduplicated list" not in user
+    # With the card tools off, the checklist does not ask for card changes.
+    disabled = specialist.build_user_prompt("alice", None)
+    assert "edit_peer_card" not in disabled
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", [None, "canonical-session"])
 async def test_deduction_specialist_uses_nested_model_config(
     monkeypatch: pytest.MonkeyPatch,
+    session_id: str | None,
 ) -> None:
     monkeypatch.setattr(settings.METRICS, "ENABLED", False)
     specialist = DeductionSpecialist()
@@ -96,6 +119,10 @@ async def test_deduction_specialist_uses_nested_model_config(
     )
 
     with (
+        patch(
+            "src.dreamer.specialists.crud.get_session",
+            new=AsyncMock(return_value=SimpleNamespace(id="canonical-session")),
+        ) as get_session,
         patch(
             "src.dreamer.specialists.crud.get_peer",
             new=AsyncMock(),
@@ -118,12 +145,28 @@ async def test_deduction_specialist_uses_nested_model_config(
             observer="alice",
             observed="alice",
             session_name="session",
+            session_id=session_id,
+            queue_item_id=42,
         )
 
     await_args = mock_llm_call.await_args
     if await_args is None:
         raise AssertionError("Expected dreamer LLM call")
     kwargs = await_args.kwargs
+    telemetry = kwargs["telemetry"]
+    assert telemetry.session_id == "canonical-session"
+    assert telemetry.queue_item_ids == [42]
+    assert telemetry.observer == telemetry.observed == "alice"
+    assert telemetry.observers == ["alice"]
+    if session_id is None:
+        get_session.assert_awaited_once()
+        assert get_session.await_args is not None
+        assert get_session.await_args.kwargs == {
+            "workspace_name": "workspace",
+            "session_name": "session",
+        }
+    else:
+        get_session.assert_not_awaited()
     expected_config = settings.DREAM.DEDUCTION_MODEL_CONFIG
 
     assert result.content == "done"

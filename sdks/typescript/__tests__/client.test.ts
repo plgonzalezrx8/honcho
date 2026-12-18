@@ -79,6 +79,23 @@ describe('Honcho Client', () => {
       expect(fetched).toEqual(config)
     })
 
+    test('setConfiguration replaces and clears persisted configuration', async () => {
+      for (const replacement of [{ summary: { enabled: false } }, {}]) {
+        const initial = {
+          reasoning: { enabled: false },
+          summary: { enabled: true },
+        }
+        await client.setConfiguration(initial)
+        expect(await client.getConfiguration()).toEqual(initial)
+
+        await client.setConfiguration(replacement)
+        expect(client.configuration).toEqual(replacement)
+        expect(await client.getConfiguration()).toEqual(replacement)
+        await client.refresh()
+        expect(client.configuration).toEqual(replacement)
+      }
+    })
+
     test('cached metadata is updated after setMetadata', async () => {
       const metadata = testMetadata({ cached: true })
       await client.setMetadata(metadata)
@@ -306,6 +323,22 @@ describe('Honcho Client', () => {
       const results = await client.search('test', { limit: 5 })
 
       expect(results.length).toBeLessThanOrEqual(5)
+    })
+  })
+
+  // ===========================================================================
+  // Experimental Features
+  // ===========================================================================
+
+  describe('GET /experimental', () => {
+    test('experimentalFeatures lists each feature and whether it is on', async () => {
+      const features = await client.experimentalFeatures()
+
+      // The test server turns auto workspaces on (scripts/run_ts_sdk_tests.py).
+      expect(features.map((f) => [f.name, f.enabled])).toEqual([
+        ['auto_workspaces', true],
+      ])
+      expect(typeof features[0].description).toBe('string')
     })
   })
 

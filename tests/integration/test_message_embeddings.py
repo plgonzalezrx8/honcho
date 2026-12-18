@@ -5,7 +5,7 @@ These tests verify that message embeddings are created, stored, and can be searc
 """
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -58,7 +58,7 @@ def _message(session_name: str, seq_in_session: int) -> models.Message:
         public_id=generate_nanoid(),
         seq_in_session=seq_in_session,
         token_count=1,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
 
@@ -91,12 +91,15 @@ async def test_message_embedding_created_when_setting_enabled(
         )
     ]
 
-    created_messages = await create_messages(
+    write_result = await create_messages(
         db=db_session,
         messages=messages,
         workspace_name=test_workspace.name,
         session_name=test_session.name,
     )
+    await db_session.commit()
+    await write_result.post_commit()
+    created_messages = write_result.messages
 
     assert len(created_messages) == 1
     created_message = created_messages[0]
@@ -150,12 +153,15 @@ async def test_blank_messages_are_not_sent_for_embedding(
         ),
     ]
 
-    created_messages = await create_messages(
+    write_result = await create_messages(
         db=db_session,
         messages=messages,
         workspace_name=test_workspace.name,
         session_name=test_session.name,
     )
+    await db_session.commit()
+    await write_result.post_commit()
+    created_messages = write_result.messages
 
     assert [message.content for message in created_messages] == [
         blank_content,
@@ -213,12 +219,15 @@ async def test_message_embedding_not_created_when_setting_disabled(
         )
     ]
 
-    created_messages = await create_messages(
+    write_result = await create_messages(
         db=db_session,
         messages=messages,
         workspace_name=test_workspace.name,
         session_name=test_session.name,
     )
+    await db_session.commit()
+    await write_result.post_commit()
+    created_messages = write_result.messages
 
     assert len(created_messages) == 1
     created_message = created_messages[0]
@@ -267,12 +276,15 @@ async def test_multiple_message_embeddings_created_when_setting_enabled(
         ),
     ]
 
-    created_messages = await create_messages(
+    write_result = await create_messages(
         db=db_session,
         messages=messages,
         workspace_name=test_workspace.name,
         session_name=test_session.name,
     )
+    await db_session.commit()
+    await write_result.post_commit()
+    created_messages = write_result.messages
 
     assert len(created_messages) == 2
 
@@ -323,12 +335,15 @@ async def test_semantic_search_when_embeddings_enabled(
         )
     ]
 
-    created_messages = await create_messages(
+    write_result = await create_messages(
         db=db_session,
         messages=messages,
         workspace_name=test_workspace.name,
         session_name=test_session.name,
     )
+    await db_session.commit()
+    await write_result.post_commit()
+    created_messages = write_result.messages
 
     assert len(created_messages) == 1
     created_message = created_messages[0]
@@ -504,7 +519,7 @@ async def test_search_messages_external_lookup_happens_before_tracked_db(
         content="Relevant external search result",
         seq_in_session=1,
         token_count=5,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
     class FakeDb:
@@ -600,8 +615,8 @@ async def test_search_messages_temporal_external_lookup_happens_before_tracked_d
     monkeypatch.setattr(settings.VECTOR_STORE, "TYPE", "external")
 
     call_order: list[str] = []
-    after_date = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    before_date = datetime(2024, 12, 31, tzinfo=timezone.utc)
+    after_date = datetime(2024, 1, 1, tzinfo=UTC)
+    before_date = datetime(2024, 12, 31, tzinfo=UTC)
     message = models.Message(
         workspace_name="workspace",
         session_name="session",
@@ -609,7 +624,7 @@ async def test_search_messages_temporal_external_lookup_happens_before_tracked_d
         content="Relevant temporal external search result",
         seq_in_session=1,
         token_count=5,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
     class FakeDb:
@@ -742,12 +757,15 @@ async def test_message_chunking_creates_multiple_embeddings(
         )
     ]
 
-    created_messages = await create_messages(
+    write_result = await create_messages(
         db=db_session,
         messages=messages,
         workspace_name=test_workspace.name,
         session_name=test_session.name,
     )
+    await db_session.commit()
+    await write_result.post_commit()
+    created_messages = write_result.messages
 
     assert len(created_messages) == 1
     created_message = created_messages[0]

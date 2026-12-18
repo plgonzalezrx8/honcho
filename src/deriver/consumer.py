@@ -6,15 +6,24 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from src import crud, models
+from src.crud.lifecycle import live_message_row
 from src.dependencies import tracked_db
 from src.deriver.deriver import process_representation_tasks_batch
+from src.deriver.ingest_enqueue import sweep_pending_ingest
+from src.deriver.scope_backfill import (
+    process_scope_backfill,
+    process_scope_removal,
+)
 from src.dreamer import process_dream
 from src.exceptions import ResourceNotFoundException, ValidationException
 from src.models import Message
-from src.reconciler.queue_cleanup import cleanup_queue_items
+from src.organizer.run import refresh_suggestions
+from src.reconciler.backfill import resolve_backfill, run_backfill_cycle
+from src.reconciler.queue_cleanup import cleanup_queue_items, cleanup_write_receipts
 from src.reconciler.sync_vectors import run_vector_reconciliation_cycle
 from src.schemas import ReconcilerType, ResolvedConfiguration
 from src.telemetry.events import (
+    BackfillCompletedEvent,
     CleanupStaleItemsCompletedEvent,
     DeletionCompletedEvent,
     SyncVectorsCompletedEvent,
@@ -23,9 +32,13 @@ from src.telemetry.events import (
 from src.telemetry.logging import log_performance_metrics
 from src.utils import summarizer
 from src.utils.queue_payload import (
+    RETRY_ATTEMPTS_PAYLOAD_KEY,
     DeletionPayload,
     DreamPayload,
+    OrganizePayload,
     ReconcilerPayload,
+    ScopeBackfillPayload,
+    ScopeRemovalPayload,
     SummaryPayload,
     WebhookPayload,
 )
@@ -38,7 +51,11 @@ logging.getLogger("sqlalchemy.engine.Engine").disabled = True
 async def process_item(queue_item: models.QueueItem) -> None:
     """Process a single item from the queue."""
     task_type = queue_item.task_type
-    queue_payload = queue_item.payload
+    # Drop the work-unit retry counter before payload validation: every payload
+    # model sets extra="forbid", so leaving it in burns the item as
+    # extra_forbidden on the reclaim that was supposed to retry it.
+    queue_payload = dict(queue_item.payload or {})
+    queue_payload.pop(RETRY_ATTEMPTS_PAYLOAD_KEY, None)
     workspace_name = queue_item.workspace_name
 
     # Handle reconciler first - it's the only task type that doesn't require workspace_name
@@ -73,7 +90,9 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 queue_payload,
             )
             raise ValueError(f"Invalid payload structure: {str(e)}") from e
-        await webhook_delivery.deliver_webhook(validated, workspace_name)
+        await webhook_delivery.deliver_webhook(
+            validated, workspace_name, tenant_id=queue_item.tenant_id
+        )
 
     elif task_type == "summary":
         try:
@@ -101,6 +120,7 @@ async def process_item(queue_item: models.QueueItem) -> None:
                     .where(models.Message.workspace_name == workspace_name)
                     .where(models.Message.session_name == validated.session_name)
                     .where(models.Message.id == message_id)
+                    .where(live_message_row())
                 )
                 result = await db.execute(stmt)
 
@@ -121,6 +141,8 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 validated.message_seq_in_session,
                 message_public_id,
                 validated.configuration,
+                queue_item_id=queue_item.id,
+                receipt_id=queue_item.receipt_id,
             )
             log_performance_metrics("summary", f"{workspace_name}_{message_id}")
 
@@ -135,7 +157,7 @@ async def process_item(queue_item: models.QueueItem) -> None:
                     queue_payload,
                 )
                 raise ValueError(f"Invalid payload structure: {str(e)}") from e
-            await process_dream(validated, workspace_name)
+            await process_dream(validated, workspace_name, queue_item_id=queue_item.id)
 
     elif task_type == "deletion":
         with sentry_sdk.start_transaction(name="process_deletion_task", op="deriver"):
@@ -150,6 +172,49 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 raise ValueError(f"Invalid payload structure: {str(e)}") from e
             await process_deletion(validated, workspace_name)
 
+    elif task_type == "scope_backfill":
+        with sentry_sdk.start_transaction(
+            name="process_scope_backfill_task", op="deriver"
+        ):
+            try:
+                validated = ScopeBackfillPayload(**queue_payload)
+            except ValidationError as e:
+                logger.error(
+                    "Invalid scope_backfill payload received: %s. Payload: %s",
+                    str(e),
+                    queue_payload,
+                )
+                raise ValueError(f"Invalid payload structure: {str(e)}") from e
+            await process_scope_backfill(validated, workspace_name)
+
+    elif task_type == "scope_removal":
+        with sentry_sdk.start_transaction(
+            name="process_scope_removal_task", op="deriver"
+        ):
+            try:
+                validated = ScopeRemovalPayload(**queue_payload)
+            except ValidationError as e:
+                logger.error(
+                    "Invalid scope_removal payload received: %s. Payload: %s",
+                    str(e),
+                    queue_payload,
+                )
+                raise ValueError(f"Invalid payload structure: {str(e)}") from e
+            await process_scope_removal(validated, workspace_name)
+
+    elif task_type == "organize":
+        with sentry_sdk.start_transaction(name="process_organize_task", op="deriver"):
+            try:
+                OrganizePayload(**queue_payload)
+            except ValidationError as e:
+                logger.error(
+                    "Invalid organize payload received: %s. Payload: %s",
+                    str(e),
+                    queue_payload,
+                )
+                raise ValueError(f"Invalid payload structure: {str(e)}") from e
+            await refresh_suggestions(workspace_name)
+
     else:
         raise ValueError(f"Invalid task type: {task_type}")
 
@@ -161,10 +226,12 @@ async def process_representation_batch(
     observers: list[str] | None,
     observed: str | None,
     queue_item_message_ids: list[int],
+    session_id: str | None = None,
+    queue_item_ids: list[int] | None = None,
     hit_batch_token_cap: bool = False,
     was_flush_enabled: bool = False,
     batch_max_tokens: int = 0,
-) -> None:
+) -> dict[str, str]:
     """
     Prepares and processes a batch of messages for representation tasks.
 
@@ -174,23 +241,31 @@ async def process_representation_batch(
         observers: List of observers for the messages
         observed: The observed of the messages
         queue_item_message_ids: Message IDs from queue items
+        session_id: Canonical Session.id from the queue.
+        queue_item_ids: Queue rows that triggered this batch, when available.
         hit_batch_token_cap: whether the queue batcher clamped this batch to fit
         was_flush_enabled: snapshot of DERIVER.FLUSH_ENABLED at fetch time
         batch_max_tokens: DERIVER.REPRESENTATION_BATCH_TARGET_INPUT_TOKENS snapshot
+
+    Returns:
+        The observers whose save failed while another's succeeded, with each
+        error (see process_representation_tasks_batch).
     """
     if not messages or not messages[0]:
         logger.debug("process_representation_batch received no messages")
-        return
+        return {}
 
     if observed is None or observers is None or len(observers) == 0:
         raise ValueError("observed and observers are required for representation tasks")
 
-    await process_representation_tasks_batch(
+    return await process_representation_tasks_batch(
         messages,
         message_level_configuration,
         observers=observers,
         observed=observed,
         queue_item_message_ids=queue_item_message_ids,
+        session_id=session_id,
+        queue_item_ids=queue_item_ids,
         hit_batch_token_cap=hit_batch_token_cap,
         was_flush_enabled=was_flush_enabled,
         batch_max_tokens=batch_max_tokens,
@@ -341,6 +416,11 @@ async def process_reconciler(payload: ReconcilerPayload) -> None:
     - sync_vectors: Syncs pending documents/message embeddings to vector store
       and cleans up soft-deleted documents.
     - cleanup_queue: Removes old processed queue items.
+    - prune_dream_history: Marks stale Representation History runs
+      interrupted and, when a retention window is set, prunes runs past it.
+    - enqueue_ingest: Queues ingest records left `pending`.
+    - backfill (and legacy per-backfill types): Runs one cycle of a
+      registered backfill.
 
     Args:
         payload: The reconciler payload containing the reconciler type
@@ -383,6 +463,7 @@ async def process_reconciler(payload: ReconcilerPayload) -> None:
     elif reconciler_type == ReconcilerType.CLEANUP_QUEUE:
         logger.debug("Processing cleanup_queue task")
         deleted_count = await cleanup_queue_items()
+        await cleanup_write_receipts()
 
         duration_ms = (time.perf_counter() - start_time) * 1000
 
@@ -394,5 +475,36 @@ async def process_reconciler(payload: ReconcilerPayload) -> None:
                     total_duration_ms=duration_ms,
                 )
             )
+    elif reconciler_type == ReconcilerType.PRUNE_DREAM_HISTORY:
+        pruned_count = await crud.prune_dream_history()
+        if pruned_count > 0:
+            logger.info("Pruned %d dream history runs", pruned_count)
+    elif reconciler_type == ReconcilerType.ENQUEUE_INGEST:
+        swept = await sweep_pending_ingest()
+        if swept.sessions:
+            logger.info(
+                "Ingest sweep: %d sessions, %d records queued, %d orphaned, "
+                + "%d sessions fenced, %d failed",
+                swept.sessions,
+                swept.queued,
+                swept.orphaned,
+                swept.skipped,
+                swept.failed,
+            )
+    elif (
+        backfill := resolve_backfill(reconciler_type, payload.backfill_name)
+    ) is not None:
+        logger.debug("Processing backfill %s", backfill.name)
+        result = await run_backfill_cycle(backfill)
+        emit(
+            BackfillCompletedEvent(
+                backfill_name=backfill.name,
+                rows_touched=result.rows_touched,
+                batches=result.batches,
+                still_pending=result.still_pending,
+                total_duration_ms=result.duration_ms,
+            )
+        )
+
     else:
         raise ValueError(f"Unsupported reconciler type: {reconciler_type}")

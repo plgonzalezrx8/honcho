@@ -11,6 +11,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.config import settings
+from src.vector_store.tenant_namespace import resolve_namespace_prefix
 
 
 def _hash_namespace_components(*parts: str) -> str:
@@ -64,21 +65,15 @@ class VectorStore(ABC):
     - Message embeddings: {prefix}.msg.{hash}
     """
 
-    namespace_prefix: str
-
-    def __init__(self):
-        """
-        Initialize the vector store.
-        """
-        self.namespace_prefix = settings.VECTOR_STORE.NAMESPACE
-
     # === Namespace helpers ===
-    def get_vector_namespace(
+    async def get_vector_namespace(
         self,
         namespace_type: Literal["document", "message"],
         workspace_name: str,
         observer: str | None = None,
         observed: str | None = None,
+        *,
+        prefix: str | None = None,
     ) -> str:
         """
         Get the namespace for document or message embeddings.
@@ -88,6 +83,8 @@ class VectorStore(ABC):
             workspace_name: Name of the workspace
             observer: Name of the observing peer (document only)
             observed: Name of the observed peer (document only)
+            prefix: Use this namespace prefix instead of the current tenant's. Only
+                the cross-tenant background paths pass it, for the row they are on.
 
         Returns:
             Namespace string in format:
@@ -95,16 +92,24 @@ class VectorStore(ABC):
             - message: {prefix}.msg.{hash}
             where hash is derived from the workspace/peer names.
         """
+        # region ai
+        # The prefix is what keeps one tenant's vectors apart from another's — the hash
+        # below takes only workspace and peer names, which are unique within a tenant
+        # but not across tenants (every tenant has a "default" workspace). Resolved per
+        # call, never cached on the instance: this class is a process-wide singleton and
+        # an instance attribute would be one prefix for every tenant it serves.
+        # endregion
+        resolved_prefix = await resolve_namespace_prefix(prefix)
         if namespace_type == "document":
             if observer is None or observed is None:
                 raise ValueError(
                     "observer and observed are required for document namespaces"
                 )
             hash_suffix = _hash_namespace_components(workspace_name, observer, observed)
-            return f"{self.namespace_prefix}.doc.{hash_suffix}"
+            return f"{resolved_prefix}.doc.{hash_suffix}"
         elif namespace_type == "message":
             hash_suffix = _hash_namespace_components(workspace_name)
-            return f"{self.namespace_prefix}.msg.{hash_suffix}"
+            return f"{resolved_prefix}.msg.{hash_suffix}"
 
     # === Core operations ===
     @abstractmethod
@@ -207,13 +212,36 @@ def _create_store_by_type(store_type: str) -> VectorStore:
         except ImportError as exc:
             raise RuntimeError(
                 "VECTOR_STORE.TYPE is set to 'lancedb', but the 'lancedb' package "
-                + "is not installed (for example on macOS Intel, where it is omitted "
-                + "from dependencies because PyPI has no wheel). "
-                + "Use TYPE 'pgvector' or 'turbopuffer', or install lancedb manually. "
+                + "could not be imported. Install Honcho's 'lancedb' extra "
+                + "(for example, `uv sync --extra lancedb`; unavailable on Intel "
+                + "macOS), or use TYPE 'pgvector' or 'turbopuffer'. "
                 + f"Original import error: {exc}"
             ) from exc
 
         return LanceDBVectorStore()
+    elif store_type == "qdrant":
+        try:
+            from src.vector_store.qdrant import QdrantVectorStore
+        except ImportError as exc:
+            raise RuntimeError(
+                "VECTOR_STORE.TYPE is set to 'qdrant', but the 'qdrant-client' "
+                + "package could not be imported. Install Honcho's 'qdrant' extra "
+                + "(for example, `uv sync --extra qdrant`). "
+                + f"Original import error: {exc}"
+            ) from exc
+
+        return QdrantVectorStore()
+
+    elif store_type == "chromadb":
+        try:
+            from src.vector_store.chroma import ChromaVectorStore
+        except ImportError as e:
+            raise ValueError(
+                "VECTOR_STORE_TYPE=chromadb requires the chromadb extra."
+                + " Install it with: uv sync --extra chromadb"
+            ) from e
+
+        return ChromaVectorStore()
     else:
         raise ValueError(f"Unknown vector store type: {store_type}")
 

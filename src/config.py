@@ -1,9 +1,11 @@
 import logging
+import math
 import os
-from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, cast
-
 import tomllib
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, cast, get_args
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from pydantic.fields import FieldInfo
@@ -26,11 +28,16 @@ ModelTransport = Literal["anthropic", "openai", "gemini"]
 ModelAuthMode = Literal["api_key", "codex_oauth"]
 EmbeddingTransport = Literal["openai", "gemini"]
 EmbeddingDimensionsMode = Literal["auto", "always", "never"]
+EmbeddingEncodingFormat = Literal["float", "base64"]
+EmbeddingEncodingFormatMode = Literal["auto", "float", "base64"]
 
 # OpenAI-compatible models that reject the `dimensions=` request parameter.
 _EMBEDDING_KNOWN_REJECTING_MODELS: frozenset[str] = frozenset(
     {"text-embedding-ada-002"}
 )
+
+# Hosts known to serve base64 embeddings, which are ~3.6x smaller on the wire.
+_EMBEDDING_BASE64_CAPABLE_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
 
 
 def _default_embedding_model_for_transport(transport: EmbeddingTransport) -> str:
@@ -67,6 +74,43 @@ ThinkingEffortLevel = Literal[
 StructuredOutputMode = Literal["json_schema", "json_object"]
 
 
+PROVIDER_TIMEOUT_ERROR_TEXT = (
+    "provider_params.timeout must be a positive number of seconds"
+)
+
+# Values of provider_params.thinking_tool_choice_conflict: what a backend does
+# when extended thinking meets a forced tool choice, which Anthropic rejects.
+THINKING_TOOL_CHOICE_CONFLICT_MODES = frozenset(
+    {"throw", "override_thinking", "override_tool"}
+)
+
+
+def coerce_provider_timeout(value: Any) -> float:
+    """Coerce a `provider_params.timeout` value to positive, finite seconds.
+
+    Canonical implementation shared by config-load validation (here) and
+    per-request validation (`src.llm.request_builder.request_timeout_from_extra_params`,
+    which translates the ValueError into a ValidationException). Lives in
+    config.py because src.exceptions imports src.config, so config validators
+    cannot raise Honcho exception types.
+    """
+    if isinstance(value, bool):
+        raise ValueError(PROVIDER_TIMEOUT_ERROR_TEXT)
+    if isinstance(value, int | float):
+        timeout = float(value)
+    elif isinstance(value, str):
+        try:
+            timeout = float(value.strip())
+        except ValueError as exc:
+            raise ValueError(PROVIDER_TIMEOUT_ERROR_TEXT) from exc
+    else:
+        raise ValueError(PROVIDER_TIMEOUT_ERROR_TEXT)
+
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(PROVIDER_TIMEOUT_ERROR_TEXT)
+    return timeout
+
+
 class ModelOverrideSettings(BaseModel):
     """Advanced module-level transport overrides."""
 
@@ -96,6 +140,21 @@ class ModelOverrideSettings(BaseModel):
         ),
     )
 
+    @field_validator("provider_params")
+    @classmethod
+    def _validate_provider_params(cls, v: dict[str, Any]) -> dict[str, Any]:
+        """Reject bad `timeout` and `thinking_tool_choice_conflict` values at
+        config load; normalize a good timeout to float."""
+        mode = v.get("thinking_tool_choice_conflict")
+        if mode is not None and mode not in THINKING_TOOL_CHOICE_CONFLICT_MODES:
+            raise ValueError(
+                "provider_params.thinking_tool_choice_conflict must be one of "
+                + f"{sorted(THINKING_TOOL_CHOICE_CONFLICT_MODES)}, got {mode!r}"
+            )
+        if "timeout" not in v:
+            return v
+        return {**v, "timeout": coerce_provider_timeout(v["timeout"])}
+
 
 class PromptCachePolicy(BaseModel):
     """Per-call prompt-caching configuration.
@@ -120,10 +179,12 @@ def _normalize_model_transport(data: Any) -> Any:
     transport_value = update.get("transport")
     if isinstance(model_value, str) and "/" in model_value:
         prefix, bare_model = model_value.split("/", 1)
-        if prefix in {"anthropic", "openai", "gemini"}:
-            if transport_value in {None, prefix}:
-                update["transport"] = prefix
-                update["model"] = bare_model
+        if prefix in {"anthropic", "openai", "gemini"} and transport_value in (
+            None,
+            prefix,
+        ):
+            update["transport"] = prefix
+            update["model"] = bare_model
         elif prefix in {"openai-codex", "codex"} and transport_value in {
             None,
             "openai",
@@ -132,6 +193,8 @@ def _normalize_model_transport(data: Any) -> Any:
             update["model"] = bare_model
             update["auth_mode"] = "codex_oauth"
             overrides_value = update.get("overrides")
+            if isinstance(overrides_value, ModelOverrideSettings):
+                overrides_value = overrides_value.model_dump(exclude_unset=True)
             overrides = (
                 cast(dict[str, Any], overrides_value)
                 if isinstance(overrides_value, dict)
@@ -375,6 +438,17 @@ class ConfiguredEmbeddingModelSettings(BaseModel):
     transport: EmbeddingTransport = "openai"
     overrides: ModelOverrideSettings = Field(default_factory=ModelOverrideSettings)
     dimensions_mode: EmbeddingDimensionsMode = "auto"
+    encoding_format_mode: EmbeddingEncodingFormatMode = "auto"
+    max_batch_size: Annotated[int, Field(gt=0)] | None = None
+    # Client HTTP timeout in seconds. OpenAI receives seconds; Gemini converts to ms.
+    timeout: float | None = None
+
+    @field_validator("timeout", mode="before")
+    @classmethod
+    def _validate_timeout(cls, v: Any) -> float | None:
+        if v is None:
+            return None
+        return coerce_provider_timeout(v)
 
     @model_validator(mode="before")
     @classmethod
@@ -411,6 +485,16 @@ class EmbeddingModelConfig(BaseModel):
     transport: EmbeddingTransport = "openai"
     api_key: str | None = None
     base_url: str | None = None
+    max_batch_size: Annotated[int, Field(gt=0)] | None = None
+    # Client HTTP timeout in seconds. OpenAI receives seconds; Gemini converts to ms.
+    timeout: float | None = None
+
+    @field_validator("timeout", mode="before")
+    @classmethod
+    def _validate_timeout(cls, v: Any) -> float | None:
+        if v is None:
+            return None
+        return coerce_provider_timeout(v)
 
     @model_validator(mode="before")
     @classmethod
@@ -547,6 +631,8 @@ def resolve_embedding_model_config(
         transport=configured.transport,
         api_key=api_key,
         base_url=configured.overrides.base_url,
+        max_batch_size=configured.max_batch_size,
+        timeout=configured.timeout,
     )
 
 
@@ -624,6 +710,7 @@ class TomlConfigSettingsSource(PydanticBaseSettingsSource):
         "SUMMARY": "summary",
         "WEBHOOK": "webhook",
         "DREAM": "dream",
+        "ORGANIZER": "organizer",
         "VECTOR_STORE": "vector_store",
         "METRICS": "metrics",
         "TELEMETRY": "telemetry",
@@ -695,8 +782,27 @@ class DBSettings(HonchoSettings):
     CONNECTION_URI: str = (
         "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
     )
+    # The BYPASSRLS service role's connection URI, used by service_db() for the
+    # cross-tenant service paths (deriver claim, reconciler, dreamer, enqueue).
+    # region ai
+    # Unset → service_db() uses CONNECTION_URI (single-role), which is correct when
+    # MULTI_TENANT is off. When MULTI_TENANT is on the role split is required, so
+    # row-level security is enforced on the app role while service work can bypass
+    # it (a session that merely lacks a tenant would otherwise see zero rows).
+    # endregion
+    SERVICE_CONNECTION_URI: str | None = None
+    OWNER_CONNECTION_URI: str | None = None
     SCHEMA: str = "public"
     POOL_CLASS: str = "default"
+    # The pooling mode the deployment's connection path actually runs — hand-set
+    # (not probed) so it is auditable.
+    # region ai
+    # Only consulted when MULTI_TENANT is on: the session-scoped read-path binding
+    # LEAKS across tenants under a transaction/statement-mode pooler (backends are
+    # multiplexed below the session), so the startup tenant-isolation validator
+    # refuses to boot in that combination.
+    # endregion
+    POOLER_MODE: Literal["none", "session", "transaction", "statement"] = "session"
     POOL_PRE_PING: bool = True
     POOL_SIZE: Annotated[int, Field(default=10, gt=0, le=1000)] = 10
     MAX_OVERFLOW: Annotated[int, Field(default=20, ge=0, le=1000)] = 20
@@ -718,6 +824,16 @@ class DBSettings(HonchoSettings):
     # deriver backs off and retries on a later poll).
     CONNECT_TIMEOUT_SECONDS: Annotated[int, Field(default=2, gt=0, le=60)] = 2
 
+    # Time budget (milliseconds) for each message search and grep; 0 disables it.
+    # It covers the whole search, and a lower server statement_timeout is kept.
+    # A search that runs out fails with a 504 instead of running to completion.
+    SEARCH_STATEMENT_TIMEOUT_MS: Annotated[
+        int, Field(default=60_000, ge=0, le=3_600_000)
+    ] = 60_000
+
+    # Seconds a migrator waits for another migrator's advisory lock before failing
+    MIGRATION_LOCK_WAIT_SECONDS: Annotated[int, Field(default=300, gt=0, le=3600)] = 300
+
 
 class AuthSettings(HonchoSettings):
     model_config = SettingsConfigDict(env_prefix="AUTH_", extra="ignore")  # pyright: ignore
@@ -730,6 +846,23 @@ class AuthSettings(HonchoSettings):
         if self.USE_AUTH and not self.JWT_SECRET:
             raise ValueError("JWT_SECRET must be set if USE_AUTH is true")
         return self
+
+
+class TenantApiSettings(HonchoSettings):
+    model_config = SettingsConfigDict(env_prefix="TENANT_API_", extra="ignore")  # pyright: ignore
+
+    # region ai
+    # The above-tenant auth plane: this secret authenticates the operator's
+    # provisioning system (a control plane in a hosted deployment) to the
+    # tenant-registry API (/v3/tenants), never any tenant's data. It is
+    # deliberately not a JWT — under MULTI_TENANT every JWT must carry a tenant,
+    # and at tenant-creation time the tenant does not exist to be claimed, so the
+    # JWT plane cannot express this caller. Unset (the default) keeps the tenant
+    # API disabled; it is also disabled whenever MULTI_TENANT is off.
+    # Exactly one secret is accepted, so rotation under a rolling restart is a
+    # brief auth brownout — sequence the caller's secret update last.
+    # endregion
+    SECRET: str | None = None
 
 
 class SentrySettings(HonchoSettings):
@@ -828,6 +961,22 @@ class EmbeddingSettings(HonchoSettings):
             return False
         return "VECTOR_DIMENSIONS" in self.model_fields_set
 
+    def resolve_encoding_format(self) -> EmbeddingEncodingFormat:
+        """Pick the ``encoding_format`` for OpenAI embedding calls.
+
+        ``auto`` keeps the compact base64 wire format on hosts known to support
+        it and falls back to float elsewhere, since OpenAI-compatible providers
+        may answer a base64 request with an error or empty data.
+        """
+        mode = self.MODEL_CONFIG.encoding_format_mode
+        if mode != "auto":
+            return mode
+        base_url = self.MODEL_CONFIG.overrides.base_url
+        if not base_url:
+            return "base64"
+        host = urlparse(base_url).hostname
+        return "base64" if host in _EMBEDDING_BASE64_CAPABLE_HOSTS else "float"
+
 
 class DeriverSettings(HonchoSettings):
     model_config = SettingsConfigDict(  # pyright: ignore
@@ -836,7 +985,25 @@ class DeriverSettings(HonchoSettings):
 
     ENABLED: bool = True
 
-    WORKERS: Annotated[int, Field(default=1, gt=0, le=100)] = 1
+    # Concurrency within a single deriver process. Total worker count across a
+    # deployment is processes x WORKERS.
+    WORKERS: Annotated[int, Field(default=1, gt=0, le=512)] = 1
+    # region ai
+    # Bounds the DB-pool headroom the claim may assume per configured worker:
+    # effective concurrency = min(WORKERS, max(1, floor(ratio * (POOL_SIZE +
+    # MAX_OVERFLOW)))). Each in-flight work unit opens several SEQUENTIAL,
+    # short-lived sessions, so one pooled connection services several units —
+    # a 1:1 cap would waste real capacity, and no cap at all lets WORKERS
+    # exhaust the pool under load. The default is deliberately conservative
+    # until the sessions-per-unit ratio is measured (tracked in DEV-2744);
+    # derivation only ever LOWERS the configured WORKERS, and the queue
+    # manager logs and gauges the derived cap at boot. Deployments on
+    # NullPool (DB_POOL_CLASS="null") have no pool to protect, so the
+    # derivation is skipped there.
+    # endregion
+    WORKERS_PER_POOL_CONNECTION: Annotated[
+        float, Field(default=4.0, gt=0.0, le=64.0)
+    ] = 4.0
     POLLING_SLEEP_INTERVAL_SECONDS: Annotated[
         float, Field(default=1.0, gt=0.0, le=60.0)
     ] = 1.0
@@ -873,6 +1040,12 @@ class DeriverSettings(HonchoSettings):
     QUEUE_ERROR_RETENTION_SECONDS: Annotated[
         int, Field(default=30 * 24 * 3600, gt=0)
     ] = 30 * 24 * 3600  # 30 days default
+    # How long a message write's receipt and its outcomes are kept, from the write.
+    # With the reconciler's 12-hour cleanup pass, the 6-day default deletes a
+    # receipt within 7 days of its write.
+    RECEIPT_RETENTION_SECONDS: Annotated[int, Field(default=6 * 24 * 3600, gt=0)] = (
+        6 * 24 * 3600
+    )  # 6 days default
 
     @staticmethod
     def _MODEL_CONFIG_DEFAULT() -> ConfiguredModelSettings:
@@ -928,6 +1101,10 @@ class DeriverSettings(HonchoSettings):
     # When enabled, bypasses the batch token threshold and processes work immediately
     FLUSH_ENABLED: bool = False
 
+    BACKLOG_METRICS_POLL_INTERVAL_SECONDS: Annotated[int, Field(default=30, ge=1)] = 30
+
+    SCHEDULER: Literal["api", "deriver"] = "deriver"
+
     @model_validator(mode="before")
     @classmethod
     def _merge_model_config_defaults(cls, data: Any) -> Any:
@@ -954,15 +1131,14 @@ class PeerCardSettings(HonchoSettings):
     ENABLED: bool = True
 
 
-# Reasoning levels for dialectic - defined here to avoid circular imports with schemas
+# Reasoning levels for dialectic - defined here to avoid circular imports with schemas.
+# region ai
+# REASONING_LEVELS is derived from the Literal, not hand-listed: the annotation
+# rejects an invalid member but not a MISSING one, so a hand-written copy could
+# silently drop a level and still typecheck.
+# endregion
 ReasoningLevel = Literal["minimal", "low", "medium", "high", "max"]
-REASONING_LEVELS: list[ReasoningLevel] = [
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "max",
-]
+REASONING_LEVELS: list[ReasoningLevel] = list(get_args(ReasoningLevel))
 
 
 class DialecticLevelSettings(BaseModel):
@@ -1052,8 +1228,24 @@ class DialecticSettings(HonchoSettings):
     MAX_OUTPUT_TOKENS: Annotated[int, Field(default=8192, gt=0, le=100_000)] = 8192
     MAX_INPUT_TOKENS: Annotated[int, Field(default=100_000, gt=0, le=200_000)] = 100_000
 
-    # Token limit for get_recent_history tool within the agent
-    HISTORY_TOKEN_LIMIT: Annotated[int, Field(default=8192, gt=0, le=100_000)] = 8192
+    # Longest peer chat query accepted, in characters. Raise it for clients
+    # that quote recent conversation turns in the query. Workspace chat keeps
+    # its own fixed limit.
+    MAX_QUERY_LENGTH: Annotated[int, Field(default=10_000, gt=0, le=200_000)] = 10_000
+
+    # Extra tool rounds workspace chat gets on top of its level's limit. A
+    # workspace query fans out over peers where a pair query reads one
+    # representation, so it needs room to route and then recall. Not applied at
+    # "minimal", whose single round is the point of the level.
+    WORKSPACE_EXTRA_TOOL_ITERATIONS: Annotated[int, Field(default=3, ge=0, le=20)] = 3
+
+    # Show a tool-call budget line after each round, at levels allowing three
+    # or more tool iterations.
+    BUDGET_ENABLED: bool = False
+    # Add the memory-layout section to the system prompt and, for unrestricted
+    # pair queries, conclusion counts and the dreamer's `map` notes (when
+    # DREAM_NOTES_MODE=on) to the first message.
+    BRIEF_ENABLED: bool = False
 
     # Session history injection: max tokens of recent messages to include when session_id is specified.
     # Set to 0 to disable automatic session history injection.
@@ -1170,8 +1362,48 @@ class SummarySettings(HonchoSettings):
             )
         return data  # pyright: ignore[reportUnknownVariableType]
 
-    MAX_TOKENS_SHORT: Annotated[int, Field(default=1000, gt=0, le=10_000)] = 1000
-    MAX_TOKENS_LONG: Annotated[int, Field(default=4000, gt=0, le=20_000)] = 4000
+    # Per-call output caps. The prompt asks for a fraction of these as a soft
+    # target (SUMMARY_TARGET_RATIO in src/utils/summarizer.py), leaving the rest
+    # as headroom so a summary can finish instead of truncating.
+    MAX_TOKENS_SHORT: Annotated[int, Field(default=1500, gt=0, le=10_000)] = 1500
+    MAX_TOKENS_LONG: Annotated[int, Field(default=6000, gt=0, le=20_000)] = 6000
+
+    # Input budget for one summary call: prompt, previous summary and messages.
+    # The message window is chosen by count, so long messages can outgrow the
+    # model's context window; the oldest messages in the window are dropped to
+    # fit. A fixed budget, like DIALECTIC_MAX_INPUT_TOKENS, kept well under the
+    # context windows of the configured model and its fallback.
+    MAX_INPUT_TOKENS: Annotated[int, Field(default=100_000, gt=0, le=200_000)] = 100_000
+
+    @model_validator(mode="after")
+    def _validate_caps_within_model_ceiling(self) -> "SummarySettings":
+        """Keep MODEL_CONFIG.max_output_tokens a ceiling over both summary caps."""
+        ceiling = self.MODEL_CONFIG.max_output_tokens
+        if ceiling is None:
+            return self
+        for name in ("MAX_TOKENS_SHORT", "MAX_TOKENS_LONG"):
+            if getattr(self, name) > ceiling:
+                raise ValueError(
+                    f"summary.{name} must not exceed "
+                    + "summary.MODEL_CONFIG.max_output_tokens"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_input_budget_fits_previous_summary(self) -> "SummarySettings":
+        """Leave room for messages after the largest possible previous summary.
+
+        A previous summary is sent in full and can be as long as its cap, which
+        may be either one. Requiring twice the larger cap leaves at least that
+        much again for the prompt and messages.
+        """
+        minimum_budget = 2 * max(self.MAX_TOKENS_SHORT, self.MAX_TOKENS_LONG)
+        if minimum_budget > self.MAX_INPUT_TOKENS:
+            raise ValueError(
+                "summary.MAX_INPUT_TOKENS must be at least twice the larger of "
+                + "summary.MAX_TOKENS_SHORT and summary.MAX_TOKENS_LONG"
+            )
+        return self
 
 
 class WebhookSettings(HonchoSettings):
@@ -1179,6 +1411,54 @@ class WebhookSettings(HonchoSettings):
 
     SECRET: str | None = None  # Must be set if configuring webhooks
     MAX_WORKSPACE_LIMIT: int = 10
+
+
+class GraphSettings(HonchoSettings):
+    model_config = SettingsConfigDict(env_prefix="GRAPH_", extra="ignore")  # pyright: ignore
+
+    # Above this, GET /graph asks the caller to filter by observer or observed.
+    MAX_CONCLUSIONS: Annotated[int, Field(gt=0)] = 150_000
+
+
+ExperimentalFeature = Literal["auto_workspaces"]
+
+# The registry of experimental features. A new one gets a name here and an
+# off-by-default `<NAME>_ENABLED` switch in ExperimentalSettings;
+# tests/test_config.py fails until the two match.
+EXPERIMENTAL_FEATURES: dict[ExperimentalFeature, str] = {
+    "auto_workspaces": "Auto workspaces and the ingest API",
+}
+
+
+class ExperimentalFeatureState(NamedTuple):
+    name: ExperimentalFeature
+    description: str
+    enabled: bool
+
+
+class ExperimentalSettings(HonchoSettings):
+    """Switches for the experimental features, each off unless the server turns it on.
+
+    A feature's switch is `EXPERIMENTAL_<NAME>_ENABLED`, or `<NAME>_ENABLED` under
+    `[experimental]` in config.toml. Its tuning settings stay in its own section.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="EXPERIMENTAL_", extra="ignore")  # pyright: ignore
+
+    # Off, no new workspace can be created auto and every ingest route refuses
+    # (405), so a deployment doesn't offer an experimental feature to everyone
+    # who can create a workspace.
+    AUTO_WORKSPACES_ENABLED: bool = False
+
+    def is_on(self, feature: ExperimentalFeature) -> bool:
+        return bool(getattr(self, f"{feature.upper()}_ENABLED"))
+
+    def features(self) -> list[ExperimentalFeatureState]:
+        """Every registered experimental feature and whether it is on."""
+        return [
+            ExperimentalFeatureState(name, description, self.is_on(name))
+            for name, description in EXPERIMENTAL_FEATURES.items()
+        ]
 
 
 class MetricsSettings(HonchoSettings):
@@ -1257,6 +1537,10 @@ class CacheSettings(HonchoSettings):
     # for Redis Cluster). A standalone client cannot follow the MOVED redirects
     # such deployments return for keys hashed to another shard.
     CLUSTER: bool = False
+    CONNECT_TIMEOUT_SECONDS: Annotated[float, Field(default=5.0, gt=0, le=60)] = 5.0
+    CONNECT_RETRIES: Annotated[int, Field(default=3, ge=0, le=10)] = 3
+    # Redis connections per process (per node with CLUSTER). cashews defaults to 10.
+    MAX_CONNECTIONS: Annotated[int, Field(default=50, gt=0, le=10_000)] = 50
     NAMESPACE: str | None = None
     DEFAULT_TTL_SECONDS: Annotated[int, Field(default=300, ge=1, le=86_400)] = (
         300  # how long to keep items in cache
@@ -1265,6 +1549,21 @@ class CacheSettings(HonchoSettings):
     DEFAULT_LOCK_TTL_SECONDS: Annotated[int, Field(default=5, ge=1, le=86_400)] = (
         5  # how long to hold a lock on a resource when fetching DB after cache miss
     )
+
+    # Serve offset-paginated list requests (`?page=N`) with a keyset seek from
+    # a cached position where possible; see src/utils/pagination.py.
+    PAGINATION_OFFSET_SHIM: bool = True
+    # ai: long enough to span a pause in a client's walk, short enough that abandoned walks expire
+    PAGINATION_POSITION_TTL_SECONDS: Annotated[
+        int, Field(default=600, ge=1, le=86_400)
+    ] = 600
+    # How stale `total` may be on pages after the first.
+    PAGINATION_COUNT_TTL_SECONDS: Annotated[int, Field(default=60, ge=1, le=3_600)] = 60
+    # How stale `total` may be on a list past PAGINATION_COUNT_LIMIT: such a list
+    # reports a full count taken in the background at most this often.
+    PAGINATION_ESTIMATE_REFRESH_SECONDS: Annotated[
+        int, Field(default=600, ge=1, le=86_400)
+    ] = 600
 
     # Polling interval while waiting for another worker's fetch lock. cashews
     # defaults to 0, which busy-spins the event loop for the whole wait.
@@ -1299,6 +1598,54 @@ class SurprisalSettings(BaseModel):
     INCLUDE_LEVELS: list[str] = ["explicit", "deductive"]
 
 
+class OrganizerSettings(HonchoSettings):
+    """The auto-workspace organizer (experimental)."""
+
+    model_config = SettingsConfigDict(  # pyright: ignore
+        env_prefix="ORGANIZER_", env_nested_delimiter="__", extra="ignore"
+    )
+
+    # Whether the organizer works out who is who past the identity rules: one
+    # model call (MODEL_CONFIG) reads the workspace's roster and groups the
+    # accounts that are one person. Off, the rules alone suggest. A workspace
+    # can set its own with `organizer.model_enabled` in its configuration. With
+    # no API key and no base URL for the model's transport it runs as off.
+    MODEL_ENABLED: bool = True
+    # Output budget of one roster call: it lists every group it finds, and a
+    # smaller model's reasons run long (Claude Haiku 5.5 needed more than 8,000
+    # on a 700-account roster).
+    ROSTER_MAX_OUTPUT_TOKENS: Annotated[int, Field(default=16_000, gt=0, le=64_000)] = (
+        16_000
+    )
+    # A roster longer than this is read in overlapping batches, by name.
+    ROSTER_MAX_TOKENS: Annotated[int, Field(default=100_000, ge=1_000)] = 100_000
+    # Model calls one refresh makes at a time.
+    CONCURRENCY: Annotated[int, Field(default=4, gt=0, le=32)] = 4
+
+    @staticmethod
+    def _MODEL_CONFIG_DEFAULT() -> ConfiguredModelSettings:
+        # Claude Sonnet 5.5: on real data its roster linked 88 to 91 of 98 true
+        # pairs with no wrong link, where Claude Haiku 5.5 varied from run to
+        # run (see the benchmark README).
+        return ConfiguredModelSettings(
+            transport="anthropic",
+            model="claude-sonnet-5-5",
+        )
+
+    MODEL_CONFIG: ConfiguredModelSettings = Field(default_factory=_MODEL_CONFIG_DEFAULT)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _merge_model_config_defaults(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            _fill_defaults_for_nested_field(
+                cast(dict[str, Any], data),
+                "MODEL_CONFIG",
+                cls._MODEL_CONFIG_DEFAULT,
+            )
+        return data  # pyright: ignore[reportUnknownVariableType]
+
+
 class DreamSettings(HonchoSettings):
     model_config = SettingsConfigDict(  # pyright: ignore
         env_prefix="DREAM_", env_nested_delimiter="__", extra="ignore"
@@ -1308,15 +1655,49 @@ class DreamSettings(HonchoSettings):
     DOCUMENT_THRESHOLD: Annotated[int, Field(default=50, gt=0, le=1000)] = 50
     IDLE_TIMEOUT_MINUTES: Annotated[int, Field(default=60, gt=0, le=1440)] = 60
     MIN_HOURS_BETWEEN_DREAMS: Annotated[int, Field(default=8, gt=0, le=72)] = 8
+    DUE_POLL_INTERVAL_SECONDS: Annotated[int, Field(default=300, ge=1)] = 300
+    MAX_ENQUEUED_PER_POLL: Annotated[int, Field(default=100, gt=0, le=10_000)] = 100
     ENABLED_TYPES: list[str] = ["omni"]
 
-    # Agent iteration limit - increased for extended reasoning workflow
+    # Card-refresh dreams only; capped further by the specialist's own ceiling.
+    # Deduction and induction use the per-specialist limits below.
     MAX_TOOL_ITERATIONS: Annotated[int, Field(default=20, gt=0, le=50)] = 20
-
-    # Token limit for get_recent_history tool within the agent
-    HISTORY_TOKEN_LIMIT: Annotated[int, Field(default=16_384, gt=0, le=200_000)] = (
-        16_384
+    DEDUCTION_MAX_TOOL_ITERATIONS: Annotated[int, Field(default=12, ge=1, le=50)] = 12
+    INDUCTION_MAX_TOOL_ITERATIONS: Annotated[int, Field(default=10, ge=1, le=50)] = 10
+    # Deduction and induction start with a description of how memory is
+    # organized and conclusion counts by level.
+    BRIEF_ENABLED: bool = False
+    # Cap on the since-last-dream work list in the brief. A larger backlog is
+    # worked through over consecutive dreams.
+    BRIEF_MAX_NEW_CONCLUSIONS: Annotated[int, Field(default=50, ge=1, le=500)] = 50
+    # Token cap on the same list: conclusions created through the API can be
+    # long. At least one is always shown, so one huge conclusion can't stall it.
+    BRIEF_MAX_NEW_CONCLUSION_TOKENS: Annotated[
+        int, Field(default=8000, ge=500, le=100_000)
+    ] = 8000
+    # Deduction and induction see a tool-call budget line, the last iterations
+    # are reserved for writes, and the final call at the limit can still write.
+    BUDGET_ENABLED: bool = False
+    # Working notes carried between dreams: "off", "shadow" (written but never
+    # loaded, so a sample can be judged) or "on".
+    NOTES_MODE: Literal["off", "shadow", "on"] = "off"
+    # Split evenly between deduction's and induction's own entries.
+    NOTES_MAX_TOKENS: Annotated[int, Field(default=3000, ge=100, le=20_000)] = 3000
+    # Iterations reserved for writes at the end of a pass. Unset means 15% of
+    # the specialist's limit, rounded, with a minimum of one, and at most one
+    # less than the limit.
+    WRITE_WINDOW_ITERATIONS: Annotated[int | None, Field(default=None, ge=1, le=50)] = (
+        None
     )
+    # Representation History: each dream's created and removed conclusions and
+    # peer-card changes, readable through the dreams API. Kept until deleted
+    # with their session, workspace or conclusion. With a retention window set,
+    # the reconciler prunes a run past it to the created conclusions that still
+    # exist, and deletes it once none do.
+    HISTORY_ENABLED: bool = True
+    HISTORY_RETENTION_DAYS: Annotated[
+        int | None, Field(default=None, ge=1, le=3650)
+    ] = None
 
     @staticmethod
     def _DEDUCTION_MODEL_CONFIG_DEFAULT() -> ConfiguredModelSettings:
@@ -1382,12 +1763,14 @@ class DreamSettings(HonchoSettings):
 
 
 class VectorStoreSettings(HonchoSettings):
-    """Settings for vector store (pgvector, Turbopuffer, or LanceDB)."""
+    """Settings for vector store (pgvector, Turbopuffer, LanceDB, Qdrant, or ChromaDB)."""
 
     model_config = SettingsConfigDict(env_prefix="VECTOR_STORE_", extra="ignore")  # pyright: ignore
 
     # Vector store type to use
-    TYPE: Literal["pgvector", "turbopuffer", "lancedb"] = "pgvector"
+    TYPE: Literal["pgvector", "turbopuffer", "lancedb", "qdrant", "chromadb"] = (
+        "pgvector"
+    )
 
     MIGRATED: bool = False
 
@@ -1413,15 +1796,63 @@ class VectorStoreSettings(HonchoSettings):
     # LanceDB-specific settings (local embedded mode)
     LANCEDB_PATH: str = "./lancedb_data"
 
+    # Qdrant-specific settings
+    QDRANT_URL: str = "http://localhost:6333"
+    QDRANT_API_KEY: str | None = None
+    QDRANT_PREFER_GRPC: bool = False
+    QDRANT_GRPC_PORT: int = 6334
+    QDRANT_HTTPS: bool | None = None
+    QDRANT_PREFIX: str | None = None
+    QDRANT_TIMEOUT: int | None = None
+
+    # ChromaDB-specific settings
+    # CHROMA_CLIENT_MODE selects the deployment shape:
+    # - "http": self-hosted Chroma server at CHROMA_HOST:CHROMA_PORT
+    # - "cloud": Chroma Cloud (requires CHROMA_API_KEY)
+    # Embedded persistence is unsafe across Honcho's API/worker processes.
+    CHROMA_CLIENT_MODE: Literal["http", "cloud"] = "http"
+    CHROMA_HOST: str = "localhost"
+    CHROMA_PORT: Annotated[int, Field(default=8000, gt=0)] = 8000
+    CHROMA_SSL: bool = False
+    CHROMA_API_KEY: str | None = None
+    # Tenant/database are optional for cloud mode (resolved from the API key
+    # when omitted); ignored in http mode.
+    CHROMA_TENANT: str | None = None
+    CHROMA_DATABASE: str | None = None
+
     RECONCILIATION_INTERVAL_SECONDS: Annotated[int, Field(default=300, gt=0)] = (
         300  # 5 minutes
     )
+
+    @field_validator("CHROMA_CLIENT_MODE", mode="before")
+    @classmethod
+    def _reject_embedded_chroma(cls, value: Any) -> Any:
+        if value == "persistent":
+            raise ValueError(
+                "ChromaDB persistent mode is unsafe across Honcho's multiple "
+                + "processes. Use VECTOR_STORE_CHROMA_CLIENT_MODE=http with a "
+                + "Chroma server, or cloud."
+            )
+        return value
 
     @model_validator(mode="after")
     def _require_api_key_for_turbopuffer(self) -> "VectorStoreSettings":
         if self.TYPE == "turbopuffer" and not self.TURBOPUFFER_API_KEY:
             raise ValueError(
                 "VECTOR_STORE_TURBOPUFFER_API_KEY must be set when TYPE is 'turbopuffer'"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _require_api_key_for_chroma_cloud(self) -> "VectorStoreSettings":
+        if (
+            self.TYPE == "chromadb"
+            and self.CHROMA_CLIENT_MODE == "cloud"
+            and not self.CHROMA_API_KEY
+        ):
+            raise ValueError(
+                "VECTOR_STORE_CHROMA_API_KEY must be set when TYPE is 'chromadb'"
+                + " and CHROMA_CLIENT_MODE is 'cloud'"
             )
         return self
 
@@ -1453,32 +1884,15 @@ class AppSettings(HonchoSettings):
     )
 
     MAX_MESSAGE_SIZE: Annotated[int, Field(default=25_000, gt=0)] = 25_000
+    PAGINATION_COUNT_LIMIT: Annotated[int, Field(default=100_000, ge=1)] = 100_000
     EMBED_MESSAGES: bool = True
     LANGFUSE_HOST: str | None = None
     LANGFUSE_PUBLIC_KEY: str | None = None
-    # How Langfuse traces are produced:
-    #   "exporter" (default) — Langfuse is a projection over the captured
-    #     CapturedLLMCall stream (LangfuseExporter), the same source of truth as
-    #     the CloudEvents trace stream.
-    #   "inline" — legacy live instrumentation (@observe + propagate_attributes
-    #     spans during execution). Kept one release for side-by-side validation.
-    LANGFUSE_EXPORTER_MODE: Literal["inline", "exporter"] = "exporter"
-
-    @property
-    def langfuse_inline_enabled(self) -> bool:
-        """True when the legacy inline Langfuse instrumentation is active
-        (keys configured + ``LANGFUSE_EXPORTER_MODE == "inline"``)."""
-        return (
-            bool(self.LANGFUSE_PUBLIC_KEY) and self.LANGFUSE_EXPORTER_MODE == "inline"
-        )
 
     @property
     def langfuse_exporter_enabled(self) -> bool:
-        """True when the Langfuse exporter (a projection over the captured call
-        stream) is active (keys configured + ``LANGFUSE_EXPORTER_MODE == "exporter"``)."""
-        return (
-            bool(self.LANGFUSE_PUBLIC_KEY) and self.LANGFUSE_EXPORTER_MODE == "exporter"
-        )
+        """True when Langfuse keys are configured."""
+        return bool(self.LANGFUSE_PUBLIC_KEY)
 
     # Origins allowed by the FastAPI CORSMiddleware
     CORS_ORIGINS: list[str] = [
@@ -1493,9 +1907,25 @@ class AppSettings(HonchoSettings):
 
     NAMESPACE: str = "honcho"  # Top-level namespace for all settings, can be overridden by nested-model settings
 
+    # Multi-tenant isolation toggle (default off = single-tenant).
+    # region ai
+    # When on, tenant-scoped DB sessions carry a request-scoped `app.tenant` GUC
+    # so Postgres row-level-security policies resolve, and `tracked_db` requires a
+    # tenant_id (failing closed if it is absent). When off, no tenant is bound and
+    # Honcho runs as a plain single-tenant app on RLS-free Postgres.
+    # endregion
+    MULTI_TENANT: bool = False
+
+    # The tenant that owns this instance's data, when MULTI_TENANT is off.
+    TENANT_ID: Annotated[
+        str | None,
+        Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$"),
+    ] = None
+
     # Nested settings models
     DB: DBSettings = Field(default_factory=DBSettings)
     AUTH: AuthSettings = Field(default_factory=AuthSettings)
+    TENANT_API: TenantApiSettings = Field(default_factory=TenantApiSettings)
     SENTRY: SentrySettings = Field(default_factory=SentrySettings)
     LLM: LLMSettings = Field(default_factory=LLMSettings)
     EMBEDDING: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
@@ -1504,10 +1934,13 @@ class AppSettings(HonchoSettings):
     PEER_CARD: PeerCardSettings = Field(default_factory=PeerCardSettings)
     SUMMARY: SummarySettings = Field(default_factory=SummarySettings)
     WEBHOOK: WebhookSettings = Field(default_factory=WebhookSettings)
+    GRAPH: GraphSettings = Field(default_factory=GraphSettings)
+    EXPERIMENTAL: ExperimentalSettings = Field(default_factory=ExperimentalSettings)
     METRICS: MetricsSettings = Field(default_factory=MetricsSettings)
     TELEMETRY: TelemetrySettings = Field(default_factory=TelemetrySettings)
     CACHE: CacheSettings = Field(default_factory=CacheSettings)
     DREAM: DreamSettings = Field(default_factory=DreamSettings)
+    ORGANIZER: OrganizerSettings = Field(default_factory=OrganizerSettings)
     VECTOR_STORE: VectorStoreSettings = Field(default_factory=VectorStoreSettings)
     TRACE_VIEWER: TraceViewerSettings = Field(default_factory=TraceViewerSettings)
 
@@ -1553,6 +1986,36 @@ class AppSettings(HonchoSettings):
         if "NAMESPACE" not in self.METRICS.model_fields_set:
             self.METRICS.NAMESPACE = self.NAMESPACE
 
+        return self
+
+    @model_validator(mode="after")
+    def warn_unused_provider_keys(self) -> "AppSettings":
+        """Flag credentials whose transport is absent from configured workloads."""
+        model_configs = [
+            self.DERIVER.MODEL_CONFIG,
+            self.SUMMARY.MODEL_CONFIG,
+            self.DREAM.DEDUCTION_MODEL_CONFIG,
+            self.DREAM.INDUCTION_MODEL_CONFIG,
+            *(level.MODEL_CONFIG for level in self.DIALECTIC.LEVELS.values()),
+            self.ORGANIZER.MODEL_CONFIG,
+        ]
+        transports = {config.transport for config in model_configs}
+        transports.update(
+            config.fallback.transport
+            for config in model_configs
+            if config.fallback is not None
+        )
+        transports.add(self.EMBEDDING.MODEL_CONFIG.transport)
+
+        for transport in get_args(ModelTransport):
+            key_name = f"{transport.upper()}_API_KEY"
+            if getattr(self.LLM, key_name) and transport not in transports:
+                logger.warning(
+                    "LLM_%s is set but no configured workload uses transport=%s. "
+                    + "Remove it from your configuration if it is no longer needed.",
+                    key_name,
+                    transport,
+                )
         return self
 
 

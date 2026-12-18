@@ -16,7 +16,8 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import models
+from src import crud, models
+from src.config import settings
 from src.deriver.enqueue import enqueue_dream
 from src.dreamer.dream_scheduler import (
     DreamScheduler,
@@ -81,6 +82,21 @@ async def _get_dream_metadata(
     return dream_meta
 
 
+class TestSchedulerGate:
+    @pytest.mark.asyncio
+    async def test_check_and_schedule_dream_is_off_when_api_owns_scheduling(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        db_session: AsyncSession,
+        seeded_collection: models.Collection,
+    ) -> None:
+        monkeypatch.setattr(settings.DERIVER, "SCHEDULER", "api")
+
+        scheduled = await check_and_schedule_dream(db_session, seeded_collection)
+
+        assert scheduled is False
+
+
 class TestLastDreamAtCompletionWrite:
     """Regression tests for Finding 3: `last_dream_at` written at completion."""
 
@@ -104,19 +120,19 @@ class TestLastDreamAtCompletionWrite:
             await process_dream(payload, seeded_collection.workspace_name)
 
         dream_meta = await _get_dream_metadata(db_session, seeded_collection)
-        assert (
-            "last_dream_at" in dream_meta
-        ), "process_dream must write last_dream_at when run_dream returns a result"
+        assert "last_dream_at" in dream_meta, (
+            "process_dream must write last_dream_at when run_dream returns a result"
+        )
         # Must be a tz-aware UTC ISO timestamp. A naive datetime.now().isoformat()
         # would pass a loose "T in string" check but corrupt the 8h guard math
         # against tz-aware now() comparisons downstream.
         parsed = datetime.fromisoformat(dream_meta["last_dream_at"])
-        assert (
-            parsed.tzinfo is not None
-        ), f"last_dream_at must be timezone-aware, got {dream_meta['last_dream_at']!r}"
-        assert parsed.utcoffset() == timedelta(
-            0
-        ), f"last_dream_at must be UTC, got offset {parsed.utcoffset()}"
+        assert parsed.tzinfo is not None, (
+            f"last_dream_at must be timezone-aware, got {dream_meta['last_dream_at']!r}"
+        )
+        assert parsed.utcoffset() == timedelta(0), (
+            f"last_dream_at must be UTC, got offset {parsed.utcoffset()}"
+        )
 
     @pytest.mark.asyncio
     async def test_failure_path_leaves_last_dream_at_null(
@@ -168,16 +184,18 @@ class TestLastDreamAtCompletionWrite:
             internal_metadata={},
         )
         db_session.add(collection)
-        for i in range(7):
-            db_session.add(
-                models.Document(
-                    content=f"explicit {i}",
-                    level="explicit",
-                    workspace_name=workspace.name,
-                    observer=peer.name,
-                    observed=peer.name,
-                )
+        docs = [
+            models.Document(
+                content=f"explicit {i}",
+                level="explicit",
+                workspace_name=workspace.name,
+                observer=peer.name,
+                observed=peer.name,
             )
+            for i in range(7)
+        ]
+        db_session.add_all(docs)
+        await crud.record_explicit_documents(db_session, docs)
         await db_session.commit()
         await db_session.refresh(collection)
 
@@ -199,6 +217,37 @@ class TestLastDreamAtCompletionWrite:
             "last_dream_document_count must equal the current explicit-doc count "
             "at completion time; both guard fields advance together."
         )
+
+    @pytest.mark.asyncio
+    async def test_completion_reads_the_collection_explicit_count(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+    ):
+        workspace, peer = sample_data
+        collection = models.Collection(
+            observer=peer.name,
+            observed=peer.name,
+            workspace_name=workspace.name,
+            internal_metadata={},
+            explicit_count=12,
+        )
+        db_session.add(collection)
+        await db_session.commit()
+
+        payload = DreamPayload(
+            dream_type=DreamType.OMNI,
+            observer=collection.observer,
+            observed=collection.observed,
+        )
+        with patch(
+            "src.dreamer.orchestrator.run_dream",
+            new=AsyncMock(return_value=_make_dream_result()),
+        ):
+            await process_dream(payload, collection.workspace_name)
+
+        dream_meta = await _get_dream_metadata(db_session, collection)
+        assert dream_meta.get("last_dream_document_count") == 12
 
     @pytest.mark.asyncio
     async def test_exception_path_leaves_last_dream_at_null(
@@ -475,16 +524,18 @@ class TestGuardPairCoherence:
             internal_metadata={},
         )
         db_session.add(collection)
-        for i in range(50):
-            db_session.add(
-                models.Document(
-                    content=f"explicit {i}",
-                    level="explicit",
-                    workspace_name=workspace.name,
-                    observer=peer.name,
-                    observed=peer.name,
-                )
+        docs = [
+            models.Document(
+                content=f"explicit {i}",
+                level="explicit",
+                workspace_name=workspace.name,
+                observer=peer.name,
+                observed=peer.name,
             )
+            for i in range(50)
+        ]
+        db_session.add_all(docs)
+        await crud.record_explicit_documents(db_session, docs)
         await db_session.commit()
         await db_session.refresh(collection)
 
@@ -552,16 +603,18 @@ class TestGuardPairCoherence:
             internal_metadata={},
         )
         db_session.add(collection)
-        for i in range(50):
-            db_session.add(
-                models.Document(
-                    content=f"explicit {i}",
-                    level="explicit",
-                    workspace_name=workspace.name,
-                    observer=peer.name,
-                    observed=peer.name,
-                )
+        docs = [
+            models.Document(
+                content=f"explicit {i}",
+                level="explicit",
+                workspace_name=workspace.name,
+                observer=peer.name,
+                observed=peer.name,
             )
+            for i in range(50)
+        ]
+        db_session.add_all(docs)
+        await crud.record_explicit_documents(db_session, docs)
         await db_session.commit()
         await db_session.refresh(collection)
 
@@ -582,9 +635,9 @@ class TestGuardPairCoherence:
             "pre-Loop-4 the baseline was consumed at enqueue time and a "
             "silent failure would lock out retries on the same corpus."
         )
-        assert (
-            "last_dream_at" not in dream_meta
-        ), "Failed dream must not advance last_dream_at either."
+        assert "last_dream_at" not in dream_meta, (
+            "Failed dream must not advance last_dream_at either."
+        )
 
         with patch.object(
             _scheduler, "schedule_dream", new_callable=AsyncMock

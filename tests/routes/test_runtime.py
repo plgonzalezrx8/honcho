@@ -1,3 +1,5 @@
+from secrets import token_hex
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -7,10 +9,24 @@ from src.config import (
     ConfiguredModelSettings,
     FallbackModelSettings,
     ModelOverrideSettings,
+    resolve_embedding_model_config,
     settings,
 )
+from src.deriver.deriver import (
+    _get_deriver_model_config,  # pyright: ignore[reportPrivateUsage]
+)
+from src.dialectic.core import (
+    _get_dialectic_level_model_config,  # pyright: ignore[reportPrivateUsage]
+)
+from src.dreamer.specialists import DeductionSpecialist, InductionSpecialist
+from src.exceptions import AuthenticationException
 from src.llm.codex_oauth import DEFAULT_CODEX_BASE_URL
+from src.main import app as honcho_app
 from src.routers.runtime import router
+from src.security import JWTParams, create_jwt
+from src.utils.summarizer import (
+    _get_summary_model_config,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 def _runtime_client() -> TestClient:
@@ -259,8 +275,164 @@ def test_llm_runtime_exposes_fallback_model_metadata(
     }
 
 
+@pytest.mark.parametrize("endpoint", ["llm", "embeddings", "auth"])
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://private-user:private-password@openrouter.ai/api/v1",
+        "https://openrouter.ai/api/v1?key=private-query",
+        "https://openrouter.ai/api/v1#private-fragment",
+        "https://private-user:private-pw@openrouter.ai/v1?key=private-q#private-f",
+        "https://[private-invalid/v1",
+    ],
+    ids=["userinfo", "query", "fragment", "combined", "malformed"],
+)
+def test_runtime_omits_unsafe_base_urls(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, base_url: str
+) -> None:
+    monkeypatch.setattr(settings.AUTH, "USE_AUTH", False)
+    monkeypatch.setattr(settings.LLM, "OPENAI_BASE_URL", base_url)
+    overrides = ModelOverrideSettings(base_url=base_url, api_key="private-key")
+    monkeypatch.setattr(
+        settings.DIALECTIC.LEVELS["low"],
+        "MODEL_CONFIG",
+        ConfiguredModelSettings(
+            transport="openai",
+            model="primary",
+            fallback=FallbackModelSettings(
+                transport="openai", model="backup", overrides=overrides
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        settings.EMBEDDING,
+        "MODEL_CONFIG",
+        ConfiguredEmbeddingModelSettings(
+            transport="openai", model="embedding", overrides=overrides
+        ),
+    )
+
+    response = _runtime_client().get(f"/v3/runtime/{endpoint}")
+
+    assert response.status_code == 200
+    assert "private-" not in response.text
+    body = response.json()
+    if endpoint != "embeddings":
+        llm = body["current"] if endpoint == "llm" else body["llm"]
+        assert llm["model"] == "primary"
+        assert llm["base_url"] is None
+        assert llm["fallback"]["model"] == "backup"
+        assert llm["fallback"]["base_url"] is None
+        assert llm["fallback"]["auth_mechanism"] == "api_key"
+    if endpoint != "llm":
+        embeddings = body if endpoint == "embeddings" else body["embeddings"]
+        assert embeddings["model"] == "embedding"
+        assert embeddings["base_url"] is None
+        assert embeddings["auth_mechanism"] == "api_key"
+
+
+@pytest.mark.parametrize("endpoint", ["llm", "embeddings", "auth"])
+def test_runtime_requires_admin(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
+    def non_admin(_token: str) -> JWTParams:
+        return JWTParams(w="workspace", tn="tenant")
+
+    monkeypatch.setattr(settings.AUTH, "USE_AUTH", True)
+    monkeypatch.setattr("src.security.verify_jwt", non_admin)
+    with pytest.raises(AuthenticationException, match="requires admin privileges"):
+        _runtime_client().get(
+            f"/v3/runtime/{endpoint}", headers={"Authorization": "Bearer mock"}
+        )
+
+
 def test_runtime_openapi_schema_renders_recursive_fallback() -> None:
     response = _runtime_client().get("/openapi.json")
 
     assert response.status_code == 200
     assert "RuntimeModelInfo" in response.json()["components"]["schemas"]
+
+
+@pytest.mark.parametrize("endpoint", ["llm", "embeddings", "auth"])
+@pytest.mark.parametrize(
+    ("identity", "detail"),
+    [
+        ("admin", None),
+        ("nonadmin", "Resource requires admin privileges"),
+        ("missing", "No access token provided"),
+        ("invalid", "Invalid JWT"),
+    ],
+    ids=["admin", "nonadmin", "missing", "invalid"],
+)
+def test_runtime_jwt_access(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, identity: str, detail: str | None
+) -> None:
+    monkeypatch.setattr(settings, "MULTI_TENANT", False)
+    secret = token_hex(32)
+    monkeypatch.setattr(settings.AUTH, "JWT_SECRET", secret)
+    monkeypatch.setattr(settings.AUTH, "USE_AUTH", True)
+    headers: dict[str, str] = {}
+    if identity != "missing":
+        params = JWTParams(w="test") if identity == "nonadmin" else JWTParams(ad=True)
+        headers["Authorization"] = f"Bearer {create_jwt(params)}"
+        if identity == "invalid":
+            # A syntactically valid admin token signed by the wrong key.
+            monkeypatch.setattr(settings.AUTH, "JWT_SECRET", token_hex(32))
+
+    response = TestClient(honcho_app).get(f"/v3/runtime/{endpoint}", headers=headers)
+    assert response.status_code == (200 if detail is None else 401)
+    if detail is None:
+        fields = {"llm": "current", "embeddings": "model", "auth": "llm_source"}
+        assert fields[endpoint] in response.json()
+    else:
+        assert response.json() == {"detail": detail}
+    assert secret not in response.text
+    if headers:
+        assert headers["Authorization"].removeprefix("Bearer ") not in response.text
+
+
+def test_runtime_routes_distinct_roles_and_keyed_embeddings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings.AUTH, "USE_AUTH", False)
+    monkeypatch.setattr(settings.LLM, "OPENAI_API_KEY", "synthetic-embedding-key")
+    monkeypatch.setattr(
+        settings.EMBEDDING, "MODEL_CONFIG", ConfiguredEmbeddingModelSettings()
+    )
+
+    def configure(target: object, field: str, role: str) -> None:
+        config = ConfiguredModelSettings(transport="openai", model=f"codex/{role}")
+        monkeypatch.setattr(target, field, config)
+
+    assert set(settings.DIALECTIC.LEVELS) == {"minimal", "low", "medium", "high", "max"}
+    for level, level_settings in settings.DIALECTIC.LEVELS.items():
+        configure(level_settings, "MODEL_CONFIG", f"dialectic.{level}")
+    configure(settings.DERIVER, "MODEL_CONFIG", "deriver")
+    configure(settings.SUMMARY, "MODEL_CONFIG", "summary")
+    configure(settings.DREAM, "DEDUCTION_MODEL_CONFIG", "dream.deduction")
+    configure(settings.DREAM, "INDUCTION_MODEL_CONFIG", "dream.induction")
+
+    roles = {
+        f"dialectic.{level}": _get_dialectic_level_model_config(level)
+        for level in settings.DIALECTIC.LEVELS
+    } | {
+        "deriver": _get_deriver_model_config(),
+        "summary": _get_summary_model_config(),
+        "dream.deduction": DeductionSpecialist().get_model_config(),
+        "dream.induction": InductionSpecialist().get_model_config(),
+    }
+    client = _runtime_client()
+    models = client.get("/v3/runtime/llm").json()["models"]
+    assert models.keys() == roles.keys()
+    for role, configured in roles.items():
+        assert models[role]["model"] == configured.model == role
+        assert models[role]["auth_mechanism"] == "codex_oauth"
+        assert models[role]["fallback"] is None
+
+    response = client.get("/v3/runtime/auth")
+    auth = response.json()
+    assert auth["llm_source"] == "dialectic.low"
+    assert auth["llm"] == models["dialectic.low"]
+    embedding = resolve_embedding_model_config(settings.EMBEDDING.MODEL_CONFIG)
+    assert embedding.api_key == "synthetic-embedding-key"
+    assert auth["embeddings"]["model"] == embedding.model
+    assert auth["embeddings"]["auth_mechanism"] == "api_key"
+    assert embedding.api_key not in response.text

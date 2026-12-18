@@ -143,9 +143,10 @@ async def test_codex_backend_uses_stream_text_when_final_response_is_empty() -> 
     assert result.raw_response == {"codex_stream_fallback": True}
 
 
-
 @pytest.mark.asyncio
-async def test_codex_backend_uses_stream_text_for_structured_output_when_final_response_is_empty() -> None:
+async def test_codex_backend_uses_stream_text_for_structured_output_when_final_response_is_empty() -> (
+    None
+):
     client = Mock()
     final_response = SimpleNamespace(
         status="completed",
@@ -163,7 +164,7 @@ async def test_codex_backend_uses_stream_text_for_structured_output_when_final_r
             events=[
                 SimpleNamespace(
                     type="response.output_text.delta",
-                    delta='{\"answer\":\"HONCHO_OK\"}',
+                    delta='{"answer":"HONCHO_OK"}',
                 ),
                 SimpleNamespace(type="response.completed", response=final_response),
             ],
@@ -185,15 +186,20 @@ async def test_codex_backend_uses_stream_text_for_structured_output_when_final_r
     assert result.cache_read_input_tokens == 3
     assert result.raw_response == {"codex_stream_fallback": True}
 
+
 @pytest.mark.asyncio
-async def test_codex_backend_falls_back_to_collected_events_on_null_output_parse_error() -> None:
+async def test_codex_backend_falls_back_to_collected_events_on_null_output_parse_error() -> (
+    None
+):
     client = Mock()
     client.responses.stream = Mock(
         return_value=FakeResponsesStream(
             SimpleNamespace(status="completed", output_text="", output=[], usage=None),
             events=[
                 SimpleNamespace(type="response.output_text.delta", delta="Hello"),
-                SimpleNamespace(type="response.output_text.delta", delta=" from fallback"),
+                SimpleNamespace(
+                    type="response.output_text.delta", delta=" from fallback"
+                ),
                 SimpleNamespace(
                     type="response.output_item.done",
                     item=SimpleNamespace(
@@ -233,7 +239,9 @@ async def test_codex_backend_falls_back_to_collected_events_on_null_output_parse
 
 
 @pytest.mark.asyncio
-async def test_codex_backend_reraises_null_output_parse_error_without_stream_parts() -> None:
+async def test_codex_backend_reraises_null_output_parse_error_without_stream_parts() -> (
+    None
+):
     client = Mock()
     client.responses.stream = Mock(
         return_value=FakeResponsesStream(
@@ -254,7 +262,9 @@ async def test_codex_backend_reraises_null_output_parse_error_without_stream_par
 @pytest.mark.asyncio
 async def test_codex_backend_final_empty_response_uses_streamed_tool_items() -> None:
     client = Mock()
-    final_response = SimpleNamespace(status="completed", output_text="", output=[], usage=None)
+    final_response = SimpleNamespace(
+        status="completed", output_text="", output=[], usage=None
+    )
     client.responses.stream = Mock(
         return_value=FakeResponsesStream(
             final_response,
@@ -288,7 +298,9 @@ async def test_codex_backend_final_empty_response_uses_streamed_tool_items() -> 
 
 
 @pytest.mark.asyncio
-async def test_codex_backend_stream_reraises_null_output_parse_error_without_signal() -> None:
+async def test_codex_backend_stream_reraises_null_output_parse_error_without_signal() -> (
+    None
+):
     client = Mock()
     client.responses.stream = Mock(
         return_value=FakeResponsesStream(
@@ -359,30 +371,117 @@ async def test_codex_backend_streams_and_normalizes_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_codex_backend_logs_final_usage_openai_errors(
+@pytest.mark.parametrize(
+    "event_type,final_error",
+    [
+        pytest.param("response.failed", RuntimeError("private-marker"), id="failed"),
+        pytest.param("response.incomplete", None, id="incomplete"),
+        pytest.param("response.cancelled", None, id="cancelled"),
+        pytest.param("error", None, id="error"),
+        pytest.param("response.output_text.delta", None, id="truncated"),
+        pytest.param(None, OpenAIError("private-marker"), id="empty-final-error"),
+        pytest.param(None, None, id="empty"),
+    ],
+)
+async def test_codex_backend_stream_requires_completion(
+    event_type: str | None,
+    final_error: Exception | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     client = Mock()
-    client.responses.stream = Mock(
-        return_value=FakeResponsesStream(
-            SimpleNamespace(status="completed", output_text="", output=[], usage=None),
-            final_exception=OpenAIError("final response unavailable"),
+    events: list[SimpleNamespace] = []
+    if event_type:
+        events.append(
+            SimpleNamespace(type=event_type, delta="partial", message="private-marker")
         )
+    client.responses.stream.return_value = FakeResponsesStream(
+        SimpleNamespace(status="completed"), events=events, final_exception=final_error
     )
+    chunks: list[StreamChunk] = []
+    with (
+        caplog.at_level(logging.DEBUG, logger="src.llm.backends.codex"),
+        pytest.raises(RuntimeError) as error,
+    ):
+        async for chunk in CodexResponsesBackend(client).stream(
+            model="gpt-5.5", messages=[], max_tokens=100
+        ):
+            chunks.append(chunk)
 
-    backend = CodexResponsesBackend(client)
+    assert not any(chunk.is_done for chunk in chunks)
+    assert "private-marker" not in str(error.value)
+    assert "private-marker" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(OpenAIError("private-marker"), id="provider"),
+        pytest.param(TypeError("'NoneType' object is not iterable"), id="null-output"),
+    ],
+)
+async def test_codex_backend_stream_rejects_interrupted_deltas(
+    failure: Exception,
+) -> None:
+    client = Mock()
+    client.responses.stream.return_value = FakeResponsesStream(
+        SimpleNamespace(status="completed"),
+        events=[SimpleNamespace(type="response.output_text.delta", delta="partial")],
+        iteration_exception=failure,
+    )
+    stream = CodexResponsesBackend(client).stream(
+        model="gpt-5.5", messages=[], max_tokens=100
+    )
+    assert (await anext(stream)).content == "partial"
+    with pytest.raises((RuntimeError, TypeError)) as error:
+        await anext(stream)
+    assert "private-marker" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "incomplete"])
+async def test_codex_backend_stream_rejects_unsuccessful_final_response(
+    status: str,
+) -> None:
+    client = Mock()
+    completed = SimpleNamespace(status="completed", usage=None)
+    client.responses.stream.return_value = FakeResponsesStream(
+        SimpleNamespace(status=status, error="private-marker"),
+        events=[SimpleNamespace(type="response.completed", response=completed)],
+    )
+    with pytest.raises(RuntimeError) as error:
+        _ = [
+            chunk
+            async for chunk in CodexResponsesBackend(client).stream(
+                model="gpt-5.5", messages=[], max_tokens=100
+            )
+        ]
+    assert "private-marker" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_codex_backend_stream_allows_missing_usage_after_completion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = Mock()
+    completed = SimpleNamespace(status="completed", usage=None)
+    client.responses.stream.return_value = FakeResponsesStream(
+        completed,
+        events=[SimpleNamespace(type="response.completed", response=completed)],
+        final_exception=OpenAIError("private-marker"),
+    )
     with caplog.at_level(logging.DEBUG, logger="src.llm.backends.codex"):
-        result: AsyncIterator[StreamChunk] = backend.stream(
-            model="gpt-5.5",
-            messages=[{"role": "user", "content": "Hello"}],
-            max_tokens=100,
-        )
-        chunks: list[StreamChunk] = [chunk async for chunk in result]
+        chunks = [
+            chunk
+            async for chunk in CodexResponsesBackend(client).stream(
+                model="gpt-5.5", messages=[], max_tokens=100
+            )
+        ]
 
     assert chunks[-1].is_done is True
+    assert chunks[-1].finish_reason == "stop"
     assert chunks[-1].output_tokens is None
-    assert "OpenAI error" in caplog.text
-    assert "final response unavailable" in caplog.text
+    assert "private-marker" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -411,7 +510,7 @@ async def test_codex_backend_converts_tools_and_tool_results() -> None:
                         call_id="call_weather",
                         name="get_weather",
                         arguments='{"city": "Miami"}',
-                    )
+                    ),
                 ],
                 usage=SimpleNamespace(input_tokens=10, output_tokens=5),
             )
@@ -535,3 +634,17 @@ async def test_codex_backend_uses_responses_json_schema_format() -> None:
     )
     assert text_config["format"]["type"] == "json_schema"
     assert text_config["format"]["name"] == "StructuredCodexResponse"
+
+
+async def test_plain_reasoning_objects_exclude_response_item_ids() -> None:
+    client = Mock()
+    item = SimpleNamespace(type="reasoning", id="item-id", encrypted_content="opaque")
+    client.responses.stream.return_value = FakeResponsesStream(
+        SimpleNamespace(status="completed", output_text="ok", output=[item])
+    )
+    result = await CodexResponsesBackend(client).complete(
+        model="fixture", messages=[], max_tokens=8
+    )
+    assert result.reasoning_details == [
+        {"type": "reasoning", "encrypted_content": "opaque"}
+    ]

@@ -7,17 +7,18 @@ so telemetry can never break the LLM call path.
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from src.config import settings
 
 from .backend import CompletionResult as BackendCompletionResult
 from .backend import ToolCallResult
+from .messages import AIMessage, ChatMessage, ToolMessage
 from .types import LLMTelemetryContext
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,8 @@ logger = logging.getLogger(__name__)
 ROLE_OUTPUT = "assistant"
 ROLE_TOOL_SCHEMA = "__tool_schema__"
 ROLE_THINKING = "__thinking__"
+ROLE_REASONING = "__reasoning__"
+ROLE_CUSTOM_INSTRUCTIONS = "__custom_instructions__"
 
 
 def canonical_json(obj: Any) -> str:
@@ -143,100 +146,49 @@ class CapturedLLMCall:
     was_stream: bool
     # True when any input message was clipped to TRACE_MAX_BYTES.
     input_truncated: bool = False
+    observers: list[str] = field(default_factory=list)
+    source_message_ids: list[str] = field(default_factory=list)
+    queue_item_ids: list[int] = field(default_factory=list)
+    parent_event_id: str | None = None
+    duration_ms: float | None = None
+    outcome: Literal["success", "error", "cancelled"] | None = None
+    error_class: str | None = None
+    retry_attempts: int | None = None
+    is_final_attempt: bool | None = None
+    effective_max_output_tokens: int | None = None
+    custom_instructions: str | None = None
 
 
-def _normalize_message(
-    message: dict[str, Any], transport: str | None
+def _project_message(
+    message: ChatMessage,
 ) -> tuple[Any, str | None, list[dict[str, Any]]]:
-    """Normalize a provider-native message to (content, tool_call_id, tool_calls).
+    """A message as trace content: (content, tool_call_id, tool_calls).
 
-    Providers stash tool calls and results outside `content` (openai's
-    `tool_calls`, gemini's `parts`), so a naive `content` read loses them. This
-    lifts them into a unified shape: `content` becomes text, `tool_calls` is a
-    list of `{id, name, input}`, and tool results surface as `content` keyed by
-    `tool_call_id`.
+    `content` is the text, `tool_calls` a list of `{id, name, input}`, and a
+    tool result surfaces as its `content`, keyed by `tool_call_id`.
     """
-    content: Any = message.get("content")
-    tool_call_id: str | None = message.get("tool_call_id")
-    tool_calls: list[dict[str, Any]] = []
-
-    if transport == "openai":
-        for tc in cast("list[dict[str, Any]]", message.get("tool_calls") or []):
-            fn = cast("dict[str, Any]", tc.get("function") or {})
-            args = fn.get("arguments")
-            if isinstance(args, str):
-                with contextlib.suppress(json.JSONDecodeError):
-                    args = json.loads(args)
-            tool_calls.append(
-                {"id": tc.get("id"), "name": fn.get("name"), "input": args}
-            )
-
-    elif transport == "gemini":
-        parts = message.get("parts")
-        if isinstance(parts, list):
-            texts: list[str] = []
-            results: list[Any] = []
-            for raw_part in cast("list[Any]", parts):
-                if not isinstance(raw_part, dict):
-                    continue
-                part = cast("dict[str, Any]", raw_part)
-                text = part.get("text")
-                if isinstance(text, str):
-                    texts.append(text)
-                elif "function_call" in part:
-                    fc = cast("dict[str, Any]", part["function_call"] or {})
-                    tool_calls.append(
-                        {"id": None, "name": fc.get("name"), "input": fc.get("args")}
-                    )
-                elif "function_response" in part:
-                    fr = cast("dict[str, Any]", part["function_response"] or {})
-                    resp = fr.get("response")
-                    if isinstance(resp, dict):
-                        results.append(cast("dict[str, Any]", resp).get("result"))
-                    else:
-                        results.append(resp)
-                    if tool_call_id is None:
-                        tool_call_id = fr.get("name")
-            content = "\n".join(texts) if texts else (results[0] if results else None)
-
-    elif transport == "anthropic" and isinstance(content, list):
-        texts = []
-        for raw_block in cast("list[Any]", content):
-            if not isinstance(raw_block, dict):
-                continue
-            block = cast("dict[str, Any]", raw_block)
-            btype = block.get("type")
-            text = block.get("text")
-            if btype == "text" and isinstance(text, str):
-                texts.append(text)
-            elif btype == "tool_use":
-                tool_calls.append(
-                    {
-                        "id": block.get("id"),
-                        "name": block.get("name"),
-                        "input": block.get("input"),
-                    }
-                )
-            elif btype == "tool_result":
-                if tool_call_id is None:
-                    tool_call_id = block.get("tool_use_id")
-                inner = block.get("content")
-                texts.append(inner if isinstance(inner, str) else canonical_json(inner))
-        content = "\n".join(texts) if texts else None
-
-    return content, tool_call_id, tool_calls
+    if isinstance(message, AIMessage):
+        return (
+            message.text,
+            None,
+            [
+                {"id": call.id, "name": call.name, "input": call.input}
+                for call in message.tool_calls
+            ],
+        )
+    if isinstance(message, ToolMessage):
+        return message.content, message.tool_call_id, []
+    return message.content, None, []
 
 
 def build_captured_messages(
-    messages: list[dict[str, Any]],
+    messages: Sequence[ChatMessage],
     memo: dict[int, CapturedMessage] | None,
-    transport: str | None = None,
 ) -> tuple[list[CapturedMessage], bool]:
-    """Create a list of CapturedMessage from LLM response messages.
+    """Create a list of CapturedMessage from an LLM call's input history.
 
     Conversation is append-only. Uses hashed message content to deduplicate
-    across turns. Messages are normalized per provider, then content is
-    truncated and hashed.
+    across turns. Content is truncated, then hashed.
     """
     captured: list[CapturedMessage] = []
     any_truncated = False
@@ -247,8 +199,8 @@ def build_captured_messages(
             captured.append(cached)
             any_truncated = any_truncated or cached.truncated
             continue
-        role = str(message.get("role", ""))
-        raw_content, tool_call_id, tool_calls = _normalize_message(message, transport)
+        role = message.role
+        raw_content, tool_call_id, tool_calls = _project_message(message)
         content, truncated = clip_for_trace(raw_content)
         any_truncated = any_truncated or truncated
         captured_message = CapturedMessage(
@@ -271,7 +223,7 @@ def build_captured_call(
     transport: str,
     provider_label: str | None,
     model: str,
-    messages: list[dict[str, Any]],
+    messages: Sequence[ChatMessage],
     tools: list[dict[str, Any]] | None,
     tool_choice: Any,
     result: BackendCompletionResult | None,
@@ -279,12 +231,15 @@ def build_captured_call(
     was_fallback: bool,
     was_stream: bool,
     finish_reason: str | None,
+    duration_ms: float | None = None,
+    outcome: Literal["success", "error", "cancelled"] | None = None,
+    error_class: str | None = None,
+    retry_attempts: int | None = None,
+    effective_max_output_tokens: int | None = None,
 ) -> CapturedLLMCall:
     """Assemble a `CapturedLLMCall` from telemetry + the provider result."""
     memo = telemetry.hash_memo if telemetry is not None else None
-    captured_messages, input_truncated = build_captured_messages(
-        messages, memo, transport
-    )
+    captured_messages, input_truncated = build_captured_messages(messages, memo)
 
     output_tool_calls = [
         _tool_call_to_dict(tc) for tc in (result.tool_calls if result else [])
@@ -326,6 +281,19 @@ def build_captured_call(
         cache_creation_tokens=result.cache_creation_input_tokens if result else 0,
         was_stream=was_stream,
         input_truncated=input_truncated,
+        observers=list(telemetry.observers) if telemetry else [],
+        source_message_ids=list(telemetry.source_message_ids) if telemetry else [],
+        queue_item_ids=list(telemetry.queue_item_ids) if telemetry else [],
+        parent_event_id=telemetry.parent_event_id if telemetry else None,
+        duration_ms=duration_ms,
+        outcome=outcome,
+        error_class=error_class,
+        retry_attempts=retry_attempts,
+        is_final_attempt=(
+            attempt >= retry_attempts if retry_attempts is not None else None
+        ),
+        effective_max_output_tokens=effective_max_output_tokens,
+        custom_instructions=telemetry.custom_instructions if telemetry else None,
     )
 
 
@@ -349,11 +317,96 @@ def _tool_call_to_dict(tool_call: ToolCallResult) -> dict[str, Any]:
     return out
 
 
+@dataclass(slots=True)
+class CapturedSpan:
+    """Start or end of a trace root, an agent run, or one tool-loop step."""
+
+    kind: Literal["trace", "run", "step"]
+    phase: Literal["start", "end"]
+    time_ns: int
+    trace_id: str | None
+    run_id: str | None
+    span_id: str | None
+    iteration: int | None
+    workspace_name: str | None
+    call_purpose: str | None
+    parent_category: str | None
+    agent_type: str | None
+    session_id: str | None
+    observer: str | None
+    observed: str | None
+    peer_name: str | None
+    track_name: str | None
+    input: Any = None
+    output: Any = None
+    is_error: bool = False
+
+
+@dataclass(slots=True)
+class CapturedToolCall:
+    """One executed tool call, captured when it finishes."""
+
+    run_id: str
+    agent_type: str
+    workspace_name: str | None
+    iteration: int | None
+    tool_call_seq: int
+    tool_call_id: str | None
+    name: str
+    input: Any
+    output: str
+    is_error: bool
+    duration_ms: float
+
+
+def build_captured_span(
+    telemetry: LLMTelemetryContext,
+    *,
+    kind: Literal["trace", "run", "step"],
+    phase: Literal["start", "end"],
+    time_ns: int,
+    input: Any = None,  # noqa: A002 - mirrors the observation field name
+    output: Any = None,
+    is_error: bool = False,
+) -> CapturedSpan:
+    """Build a `CapturedSpan` from the run's telemetry context."""
+    return CapturedSpan(
+        kind=kind,
+        phase=phase,
+        time_ns=time_ns,
+        trace_id=telemetry.trace_id,
+        run_id=telemetry.run_id,
+        span_id=telemetry.span_id,
+        iteration=telemetry.iteration,
+        workspace_name=telemetry.workspace_name,
+        call_purpose=telemetry.call_purpose,
+        parent_category=telemetry.parent_category,
+        agent_type=telemetry.agent_type,
+        session_id=telemetry.session_id,
+        observer=telemetry.observer,
+        observed=telemetry.observed,
+        peer_name=telemetry.peer_name,
+        track_name=telemetry.track_name,
+        input=input,
+        output=output,
+        is_error=is_error,
+    )
+
+
 @runtime_checkable
 class LLMCallExporter(Protocol):
     """A sink that consumes a `CapturedLLMCall`"""
 
     def export(self, call: CapturedLLMCall) -> None: ...
+
+
+@runtime_checkable
+class SpanTreeExporter(Protocol):
+    """An exporter that also consumes run/step lifecycle and executed tool calls."""
+
+    def export_span(self, span: CapturedSpan) -> None: ...
+
+    def export_tool_call(self, tool_call: CapturedToolCall) -> None: ...
 
 
 _EXPORTERS: list[LLMCallExporter] = []
@@ -375,6 +428,11 @@ def has_exporters() -> bool:
     return bool(_EXPORTERS)
 
 
+def has_span_tree_exporters() -> bool:
+    """True when at least one registered exporter is a `SpanTreeExporter`."""
+    return any(isinstance(exporter, SpanTreeExporter) for exporter in _EXPORTERS)
+
+
 def dispatch_captured_call(call: CapturedLLMCall) -> None:
     """Fan a captured call out to every exporter."""
     for exporter in _EXPORTERS:
@@ -384,20 +442,49 @@ def dispatch_captured_call(call: CapturedLLMCall) -> None:
             logger.debug("LLM call exporter failed", exc_info=True)
 
 
+def dispatch_captured_span(span: CapturedSpan) -> None:
+    """Fan a span lifecycle record out to every `SpanTreeExporter`."""
+    for exporter in _EXPORTERS:
+        if not isinstance(exporter, SpanTreeExporter):
+            continue
+        try:
+            exporter.export_span(span)
+        except Exception:  # pragma: no cover - best-effort telemetry
+            logger.debug("Span exporter failed", exc_info=True)
+
+
+def dispatch_captured_tool_call(tool_call: CapturedToolCall) -> None:
+    """Fan an executed tool call out to every `SpanTreeExporter`."""
+    for exporter in _EXPORTERS:
+        if not isinstance(exporter, SpanTreeExporter):
+            continue
+        try:
+            exporter.export_tool_call(tool_call)
+        except Exception:  # pragma: no cover - best-effort telemetry
+            logger.debug("Tool call exporter failed", exc_info=True)
+
+
 __all__ = [
     "ROLE_OUTPUT",
     "ROLE_THINKING",
     "ROLE_TOOL_SCHEMA",
     "CapturedLLMCall",
     "CapturedMessage",
+    "CapturedSpan",
+    "CapturedToolCall",
     "LLMCallExporter",
+    "SpanTreeExporter",
     "build_captured_call",
     "build_captured_messages",
+    "build_captured_span",
     "canonical_json",
     "clear_exporters",
     "clip_for_trace",
     "compute_content_hash",
     "dispatch_captured_call",
+    "dispatch_captured_span",
+    "dispatch_captured_tool_call",
     "has_exporters",
+    "has_span_tree_exporters",
     "register_exporter",
 ]

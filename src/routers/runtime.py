@@ -1,5 +1,7 @@
 """Runtime configuration introspection routes."""
 
+from urllib.parse import urlsplit
+
 from fastapi import APIRouter, Depends
 
 from src import schemas
@@ -45,6 +47,27 @@ def _effective_base_url(config: RuntimeModelConfig) -> str | None:
     return config.base_url or _default_transport_base_url(config.transport)
 
 
+def _metadata_base_url(base_url: str | None) -> str | None:
+    """Only expose plain HTTP(S) endpoints, never credentials or signed URLs."""
+    if not base_url or "\\" in base_url or any(c.isspace() for c in base_url):
+        return None
+    try:
+        url = urlsplit(base_url)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.query
+            or url.fragment
+        ):
+            return None
+        _ = url.port  # Validate the port before returning the original URL.
+    except ValueError:
+        return None
+    return base_url
+
+
 def _provider_label(config: RuntimeModelConfig, base_url: str | None) -> str:
     if (
         not isinstance(config, EmbeddingModelConfig)
@@ -78,7 +101,7 @@ def _model_info(config: RuntimeModelConfig) -> schemas.RuntimeModelInfo:
         provider=_provider_label(config, base_url),
         transport=config.transport,
         auth_mechanism=_auth_mechanism(config),
-        base_url=base_url,
+        base_url=_metadata_base_url(base_url),
         fallback=fallback,
     )
 

@@ -11,6 +11,7 @@ SESSION_OBSERVERS_LIMIT = 10
 GET_CONTEXT_MAX_TOKENS = 100000
 MAX_FILE_SIZE = 5242880  # 5MB
 MAX_MESSAGE_SIZE = 25000 # Characters
+PAGINATION_COUNT_LIMIT = 100000 # Rows a list endpoint counts for `total` before it stops
 EMBED_MESSAGES = true
 # LANGFUSE_HOST = "https://api.langfuse.com"
 # LANGFUSE_PUBLIC_KEY = "your-public-key-here"
@@ -18,6 +19,13 @@ EMBED_MESSAGES = true
 # LOCAL_METRICS_FILE = "metrics.jsonl"
 # REASONING_TRACES_FILE = "traces.jsonl"  # Path to JSONL file for reasoning traces
 NAMESPACE = "honcho"
+# Multi-tenant mode for a shared instance. Needs row-level-security policies and an
+# RLS-bypassing service role provisioned on the database out of band, JWT auth on
+# (AUTH_USE_AUTH) with tenant-bearing tokens, and a session-mode or no pooler; the
+# app refuses to boot otherwise. Self-hosted: leave off.
+# MULTI_TENANT = false
+# The tenant that owns this instance's data, with MULTI_TENANT off.
+# TENANT_ID = "acme"
 
 # Database settings
 [db]
@@ -35,6 +43,12 @@ TRACING = false
 # Per-connection establish timeout (seconds) so a single connection attempt
 # fails fast instead of hanging when the server/pooler is unreachable.
 CONNECT_TIMEOUT_SECONDS = 2
+# Time budget for each message search and grep (milliseconds; 0 disables).
+# Covers the whole search; a search that runs out returns 504. A lower
+# statement_timeout already set on the database or role is kept.
+SEARCH_STATEMENT_TIMEOUT_MS = 60000
+# Seconds a migrator waits for another migrator's lock before failing.
+MIGRATION_LOCK_WAIT_SECONDS = 300
 
 # Authentication settings
 [auth]
@@ -78,6 +92,11 @@ MAX_TOKENS_PER_REQUEST = 300000
 [embedding.model_config]
 transport = "openai"
 model = "text-embedding-3-small"
+# Optional provider request input cap. Useful for OpenAI-compatible embedding
+# APIs with smaller limits, such as DashScope text-embedding-v4.
+# max_batch_size = 10
+# Optional client HTTP timeout in seconds (OpenAI + Gemini).
+# timeout = 90.0
 
 # Optional module-level endpoint overrides
 # [embedding.model_config.overrides]
@@ -108,6 +127,8 @@ STALE_SESSION_TIMEOUT_MINUTES = 5
 # every seconds-scale poll (0.0 = run every poll, legacy behavior).
 STALE_WORK_UNIT_CLEANUP_INTERVAL_SECONDS = 60.0
 # QUEUE_ERROR_RETENTION_SECONDS = 2592000  # 30 days
+# How long a message write's receipt and its outcomes are kept, from the write
+# RECEIPT_RETENTION_SECONDS = 518400  # 6 days
 DEDUPLICATE = true
 LOG_OBSERVATIONS = false
 MAX_INPUT_TOKENS = 25000
@@ -133,8 +154,7 @@ model = "gpt-5.4-mini"
 # base_url = "https://llm.internal.example/v1"
 # api_key_env = "DERIVER_CUSTOM_API_KEY"
 
-# Optional Codex subscription OAuth for text generation. No API key is used.
-# model = "gpt-5.5"
+# For Codex OAuth, set the model above and use this instead of proxy overrides.
 # [deriver.model_config.overrides]
 # auth_mode = "codex_oauth"
 # codex_auth_path = "~/.codex/auth.json"
@@ -148,6 +168,7 @@ model = "gpt-5.4-mini"
 # api_key_env = "DERIVER_CUSTOM_BACKUP_API_KEY"
 # [deriver.model_config.overrides.provider_params]
 # verbosity = "low"
+# timeout = 3600.0
 
 # Peer card settings
 [peer_card]
@@ -157,8 +178,10 @@ ENABLED = true
 [dialectic]
 MAX_OUTPUT_TOKENS = 8192
 MAX_INPUT_TOKENS = 100000
-HISTORY_TOKEN_LIMIT = 8192
+MAX_QUERY_LENGTH = 10000 # Characters
 SESSION_HISTORY_MAX_TOKENS = 4096
+BUDGET_ENABLED = false
+BRIEF_ENABLED = false
 
 # Per-level settings for reasoning levels
 # MAX_OUTPUT_TOKENS is optional per level; if not set, uses global MAX_OUTPUT_TOKENS
@@ -209,8 +232,9 @@ model = "gpt-5.4-mini"
 ENABLED = true
 MESSAGES_PER_SHORT_SUMMARY = 20
 MESSAGES_PER_LONG_SUMMARY = 60
-MAX_TOKENS_SHORT = 1000
-MAX_TOKENS_LONG = 4000
+MAX_TOKENS_SHORT = 1500
+MAX_TOKENS_LONG = 6000
+MAX_INPUT_TOKENS = 100000
 
 [summary.model_config]
 transport = "openai"
@@ -222,6 +246,18 @@ model = "gpt-5.4-mini"
 # transport = "anthropic"
 # model = "claude-haiku-4-5"
 
+# Auto-workspace organizer (experimental): past the identity rules, one model
+# call reads the roster of accounts and groups the ones that are one person.
+[organizer]
+MODEL_ENABLED = true  # false: the identity rules only
+ROSTER_MAX_TOKENS = 100000  # longer rosters are read in batches
+ROSTER_MAX_OUTPUT_TOKENS = 16000
+CONCURRENCY = 4  # a long roster's batches read at a time
+
+[organizer.model_config]  # skipped while this transport has no API key
+transport = "anthropic"
+model = "claude-sonnet-5-5"
+
 # Dream settings
 [dream]
 ENABLED = true
@@ -229,8 +265,19 @@ DOCUMENT_THRESHOLD = 50
 IDLE_TIMEOUT_MINUTES = 60
 MIN_HOURS_BETWEEN_DREAMS = 8
 ENABLED_TYPES = ["omni"]
+# Card-refresh dreams only
 MAX_TOOL_ITERATIONS = 20
-HISTORY_TOKEN_LIMIT = 16384
+DEDUCTION_MAX_TOOL_ITERATIONS = 12
+INDUCTION_MAX_TOOL_ITERATIONS = 10
+BRIEF_ENABLED = false
+BRIEF_MAX_NEW_CONCLUSIONS = 50
+BRIEF_MAX_NEW_CONCLUSION_TOKENS = 8000
+BUDGET_ENABLED = false
+NOTES_MODE = "off"  # off | shadow | on
+NOTES_MAX_TOKENS = 3000
+# WRITE_WINDOW_ITERATIONS = 2  # default: 15% of each specialist's limit
+HISTORY_ENABLED = true
+# HISTORY_RETENTION_DAYS = 30  # default: unset, history is kept forever
 
 [dream.deduction_model_config]
 transport = "openai"
@@ -256,6 +303,17 @@ INCLUDE_LEVELS = ["explicit", "deductive"]
 SECRET = ""
 MAX_WORKSPACE_LIMIT = 10
 
+# Experimental features, each off unless turned on here or with its
+# EXPERIMENTAL_<FEATURE>_ENABLED environment variable.
+[experimental]
+# Auto workspaces and the ingest API. Off, no new workspace can be created auto
+# and every ingest route refuses (405).
+AUTO_WORKSPACES_ENABLED = false
+
+# Conclusion graph settings
+[graph]
+MAX_CONCLUSIONS = 150000
+
 # Prometheus metrics settings (pull-based metrics)
 [metrics]
 ENABLED = false
@@ -280,10 +338,13 @@ URL = "redis://localhost:6379/0?suppress=true"
 # NAMESPACE = "honcho"  # Inherits from app.NAMESPACE if not set
 DEFAULT_TTL_SECONDS = 300
 DEFAULT_LOCK_TTL_SECONDS = 5
+CONNECT_TIMEOUT_SECONDS = 5.0
+CONNECT_RETRIES = 3
+MAX_CONNECTIONS = 50
 
 # Vector store settings
 [vector_store]
-# Vector store type: "pgvector", "turbopuffer", or "lancedb"
+# Vector store type: "pgvector", "turbopuffer", "lancedb", "qdrant", or "chromadb"
 TYPE = "pgvector"
 # Migration flag: set to true when migration from pgvector is complete
 MIGRATED = false
@@ -292,4 +353,22 @@ NAMESPACE = "honcho"
 # TURBOPUFFER_API_KEY = "your-turbopuffer-api-key"
 # TURBOPUFFER_REGION = "us-east-1"
 LANCEDB_PATH = "./lancedb_data"
+# QDRANT_URL = "http://localhost:6333"
+# QDRANT_API_KEY = "your-qdrant-api-key"
+# QDRANT_PREFER_GRPC = false
+# QDRANT_GRPC_PORT = 6334
+# QDRANT_HTTPS = false
+# QDRANT_PREFIX = ""
+# QDRANT_TIMEOUT = 30
+
+# ChromaDB settings (requires the chromadb extra: uv sync --extra chromadb)
+# CHROMA_CLIENT_MODE: "http" (self-hosted server),
+# or "cloud" (Chroma Cloud; requires API key)
+CHROMA_CLIENT_MODE = "http"
+# CHROMA_HOST = "localhost"
+# CHROMA_PORT = 8000
+# CHROMA_SSL = false
+# CHROMA_API_KEY = "your-chroma-api-key"
+# CHROMA_TENANT = "your-tenant-id"
+# CHROMA_DATABASE = "your-database"
 RECONCILIATION_INTERVAL_SECONDS = 300
