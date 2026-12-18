@@ -1,4 +1,4 @@
-"""Peer commands: list, inspect, card, chat, search, create, metadata, representation."""
+"""Peer commands: list, inspect, card, chat, search, create, metadata, representation, exclude, include."""
 
 from __future__ import annotations
 
@@ -9,12 +9,15 @@ import typer
 
 from honcho.api_types import PeerConfig
 
-from honcho_cli.commands.workspace import _config_to_dict, _handle_error, _raw_list
+from honcho_cli.commands.ingest import set_peer_modeled
+from honcho_cli.commands.workspace import _config_to_dict, _handle_chat_error, _handle_error, _raw_list
+from honcho_cli.experimental import experimental
 from honcho_cli.output import print_error, print_result, use_json
+from honcho_cli.recall import parse_csv_repeatable, reject_incompatible_recall, scope_for_sdk
 from honcho_cli.validation import validate_resource_id
 
 from honcho_cli._help import HonchoTyperGroup
-from honcho_cli.common import add_common_options, get_client, get_resolved_config, handle_cmd_flags
+from honcho_cli.common import add_common_options, format_evidence, get_client, get_flag_overrides, get_resolved_config, handle_cmd_flags
 
 app = typer.Typer(cls=HonchoTyperGroup, help="List, create, chat with, search, and manage peers and their representations.")
 add_common_options(app)
@@ -130,6 +133,21 @@ def chat(
     query: str = typer.Argument(help="Question to ask about the peer"),
     target: Optional[str] = typer.Option(None, help="Target peer for perspective"),
     reasoning: Optional[str] = typer.Option(None, "--reasoning", "-r", help="Reasoning level: minimal, low, medium, high, max"),
+    scope: Optional[list[str]] = typer.Option(
+        None,
+        "--scope",
+        help="Recall only from this scope. Repeat or comma-separate for several (explicit conclusions only). Excludes -s and --sessions.",
+    ),
+    sessions: Optional[list[str]] = typer.Option(
+        None,
+        "--sessions",
+        help="Recall only from these session IDs (repeat or comma-separate); explicit conclusions only. Excludes -s and --scope.",
+    ),
+    evidence: bool = typer.Option(
+        False,
+        "--evidence",
+        help="Also report what the answer was built from: the conclusions and messages read and the tools called.",
+    ),
     workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Override workspace ID"),
     peer: Optional[str] = typer.Option(None, "--peer", "-p", help="Override peer ID"),
     session: Optional[str] = typer.Option(None, "--session", "-s", help="Override session ID"),
@@ -139,25 +157,50 @@ def chat(
 
     _REASONING_LEVELS = ("minimal", "low", "medium", "high", "max")
     if reasoning and reasoning not in _REASONING_LEVELS:
-        from honcho_cli.output import print_error
         print_error("INVALID_REASONING", f"--reasoning must be one of: {', '.join(_REASONING_LEVELS)}")
         raise typer.Exit(1)
 
     handle_cmd_flags(json_output=json_output, workspace=workspace, peer=peer, session=session)
     pid = _get_peer_id(None)
     client, config = get_client()
-    p = client.peer(pid)
+    scope_names = parse_csv_repeatable(scope, kind="scope", flag="--scope")
+    session_allowlist = parse_csv_repeatable(sessions, kind="session", flag="--sessions")
+    session_id = config.session_id or None
+    reject_incompatible_recall(
+        session_id=session_id,
+        scope=scope_names,
+        sessions=session_allowlist,
+        session_from_env=not get_flag_overrides()["session"],
+    )
+
+    chat_kwargs: dict[str, object] = {
+        "target": target,
+        "session": session_id,
+        "reasoning_level": reasoning or None,
+    }
+    scope_arg = scope_for_sdk(scope_names)
+    if scope_arg is not None:
+        chat_kwargs["scope"] = scope_arg
+    if session_allowlist is not None:
+        chat_kwargs["sessions"] = session_allowlist
 
     try:
-        response = p.chat(
-            query,
-            target=target,
-            session=config.session_id or None,
-            reasoning_level=reasoning or None,
+        p = client.peer(pid)
+        if not evidence:
+            response = p.chat(query, **chat_kwargs)
+            print_result({"peer_id": pid, "query": query, "response": response})
+            return
+        result = p.chat(query, include_evidence=True, **chat_kwargs)
+        print_result(
+            {
+                "peer_id": pid,
+                "query": query,
+                "response": result.content,
+                "evidence": format_evidence(result.evidence),
+            }
         )
-        print_result({"peer_id": pid, "query": query, "response": response})
     except Exception as e:
-        _handle_error(e, "peer", pid)
+        _handle_chat_error(e, "peer", pid)
 
 
 @app.command()
@@ -306,3 +349,32 @@ def representation(
         print_result({"peer_id": pid, "target": target, "representation": result})
     except Exception as e:
         _handle_error(e, "peer", pid)
+
+
+@app.command("exclude")
+@experimental
+def exclude_peer(
+    ref: str = typer.Argument(help="Number from `honcho ingest status`, peer ID, or display name"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Override workspace ID"),
+    json_output: bool = typer.Option(False, "--json", help="Force JSON output"),
+) -> None:
+    """Derive nothing about an imported person (`observe_me` off).
+
+    Use it between `honcho ingest import` and `honcho ingest derive`, for a bot
+    the source didn't flag or someone who shouldn't be modeled. Their messages
+    are still stored and read as others' context.
+    """
+    handle_cmd_flags(json_output=json_output, workspace=workspace)
+    set_peer_modeled(ref, False)
+
+
+@app.command("include")
+@experimental
+def include_peer(
+    ref: str = typer.Argument(help="Number from `honcho ingest status`, peer ID, or display name"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Override workspace ID"),
+    json_output: bool = typer.Option(False, "--json", help="Force JSON output"),
+) -> None:
+    """Model an imported person again (`observe_me` on)."""
+    handle_cmd_flags(json_output=json_output, workspace=workspace)
+    set_peer_modeled(ref, True)

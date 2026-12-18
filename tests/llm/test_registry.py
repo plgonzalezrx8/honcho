@@ -1,35 +1,147 @@
-"""Tests for src.llm.registry helpers."""
+"""Tests for the provider-client registry in src/llm/registry.py.
+
+Locks the HTTP-timeout behavior added for the Gemini transport (#785) and
+pins the existing 600s timeout on the Anthropic clients so regressions on
+either side are caught at unit-test time.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
+from google.genai import types as genai_types
 
+from src import config as app_config
 from src.config import ModelConfig
-from src.llm import registry
+from src.llm import registry as registry_module
 from src.llm.backends.codex import CodexResponsesBackend
 from src.llm.codex_oauth import CodexOAuthCredentials
-from src.llm.registry import _default_headers_for  # pyright: ignore[reportPrivateUsage]
 from src.llm.types import ProviderClient
 
-
-def test_default_headers_for_openrouter_base_url() -> None:
-    """OpenRouter base URLs get the app-attribution headers."""
-    headers = _default_headers_for("https://openrouter.ai/api/v1")
-    assert headers["HTTP-Referer"] == "https://honcho.dev"
-    assert headers["X-Openrouter-Title"] == "Honcho"
+# Gemini's HttpOptions.timeout is an int in milliseconds; keep it in lockstep
+# with the Anthropic client's 600s timeout to match the rest of the registry.
+_GEMINI_TIMEOUT_MS = 600_000
+_ANTHROPIC_TIMEOUT_S = 600.0
 
 
-def test_default_headers_for_non_openrouter_base_url() -> None:
-    """Other OpenAI-compatible providers get no extra headers."""
-    assert _default_headers_for("https://api.openai.com/v1") == {}
+@pytest.fixture(autouse=True)
+def patch_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Default the LLM settings so the registry reads valid values."""
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    yield
 
 
-def test_default_headers_for_none_base_url() -> None:
-    """A missing base URL (default OpenAI) gets no extra headers."""
-    assert _default_headers_for(None) == {}
+@pytest.fixture
+def fresh_lru_caches() -> Iterator[None]:
+    """Drop lru_cache state so each test exercises a fresh client build."""
+    registry_module.get_anthropic_client.cache_clear()
+    registry_module.get_gemini_client.cache_clear()
+    registry_module.get_anthropic_override_client.cache_clear()
+    registry_module.get_gemini_override_client.cache_clear()
+    yield
+    registry_module.get_anthropic_client.cache_clear()
+    registry_module.get_gemini_client.cache_clear()
+    registry_module.get_anthropic_override_client.cache_clear()
+    registry_module.get_gemini_override_client.cache_clear()
+
+
+@pytest.mark.usefixtures("fresh_lru_caches")
+def test_get_gemini_client_sets_http_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default Gemini client must carry an HttpOptions timeout, not None."""
+    monkeypatch.setattr(app_config.settings.LLM, "GEMINI_BASE_URL", None)
+
+    with patch("google.genai.Client") as mock_client:
+        registry_module.get_gemini_client()
+
+    assert mock_client.call_count == 1
+    http_options = mock_client.call_args.kwargs["http_options"]
+    assert isinstance(http_options, genai_types.HttpOptions)
+    assert http_options.timeout == _GEMINI_TIMEOUT_MS
+
+
+@pytest.mark.usefixtures("fresh_lru_caches")
+def test_get_gemini_client_preserves_custom_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Base URL and timeout must coexist on the default Gemini client."""
+    monkeypatch.setattr(
+        app_config.settings.LLM, "GEMINI_BASE_URL", "https://gemini-proxy.example.com"
+    )
+
+    with patch("google.genai.Client") as mock_client:
+        registry_module.get_gemini_client()
+
+    http_options = mock_client.call_args.kwargs["http_options"]
+    assert isinstance(http_options, genai_types.HttpOptions)
+    assert http_options.base_url == "https://gemini-proxy.example.com"
+    assert http_options.timeout == _GEMINI_TIMEOUT_MS
+
+
+@pytest.mark.usefixtures("fresh_lru_caches")
+def test_get_gemini_override_client_sets_http_timeout() -> None:
+    """Override Gemini client must also carry a timeout."""
+    with patch("google.genai.Client") as mock_client:
+        registry_module.get_gemini_override_client(
+            "https://gemini-proxy.example.com", "sk-override"
+        )
+
+    http_options = mock_client.call_args.kwargs["http_options"]
+    assert isinstance(http_options, genai_types.HttpOptions)
+    assert http_options.base_url == "https://gemini-proxy.example.com"
+    assert http_options.timeout == _GEMINI_TIMEOUT_MS
+
+
+@pytest.mark.usefixtures("fresh_lru_caches")
+def test_get_gemini_override_client_handles_missing_base_url() -> None:
+    """Override Gemini client with no base URL still carries a timeout."""
+    with patch("google.genai.Client") as mock_client:
+        registry_module.get_gemini_override_client(None, "sk-override")
+
+    http_options = mock_client.call_args.kwargs["http_options"]
+    assert isinstance(http_options, genai_types.HttpOptions)
+    assert http_options.timeout == _GEMINI_TIMEOUT_MS
+
+
+@pytest.mark.usefixtures("fresh_lru_caches")
+def test_get_anthropic_client_keeps_600s_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anthropic timeout is the established behavior — lock it."""
+    monkeypatch.setattr(app_config.settings.LLM, "ANTHROPIC_BASE_URL", None)
+
+    with patch("anthropic.AsyncAnthropic") as mock_anthropic:
+        registry_module.get_anthropic_client()
+
+    assert mock_anthropic.call_args.kwargs["timeout"] == _ANTHROPIC_TIMEOUT_S
+
+
+@pytest.mark.usefixtures("fresh_lru_caches")
+def test_get_anthropic_override_client_keeps_600s_timeout() -> None:
+    """Override Anthropic client also keeps the 600s timeout."""
+    with patch("anthropic.AsyncAnthropic") as mock_anthropic:
+        registry_module.get_anthropic_override_client(None, "sk-override")
+
+    assert mock_anthropic.call_args.kwargs["timeout"] == _ANTHROPIC_TIMEOUT_S
+
+
+def test_gemini_http_options_builder_applies_timeout() -> None:
+    """The shared helper must always set a timeout, even with no base_url."""
+    options = registry_module._build_gemini_http_options(None)  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(options, genai_types.HttpOptions)
+    assert options.timeout == _GEMINI_TIMEOUT_MS
+    assert options.base_url is None
+
+    options = registry_module._build_gemini_http_options("https://example.com")  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(options, genai_types.HttpOptions)
+    assert options.timeout == _GEMINI_TIMEOUT_MS
+    assert options.base_url == "https://example.com"
+
 
 def test_codex_oauth_client_bypasses_default_openai_client(
     monkeypatch: pytest.MonkeyPatch,
@@ -56,11 +168,13 @@ def test_codex_oauth_client_bypasses_default_openai_client(
         assert default_headers == (("originator", "codex_cli_rs"),)
         return codex_client
 
-    monkeypatch.setattr(registry, "resolve_codex_oauth_credentials", fake_resolve)
-    monkeypatch.setattr(registry, "get_codex_oauth_client", fake_client)
-    monkeypatch.setitem(registry.CLIENTS, "openai", default_client)
+    monkeypatch.setattr(
+        registry_module, "resolve_codex_oauth_credentials", fake_resolve
+    )
+    monkeypatch.setattr(registry_module, "get_codex_oauth_client", fake_client)
+    monkeypatch.setitem(registry_module.CLIENTS, "openai", default_client)
 
-    client = registry.client_for_model_config(
+    client = registry_module.client_for_model_config(
         "openai",
         ModelConfig(
             model="gpt-5.5",
@@ -99,10 +213,12 @@ async def test_async_codex_oauth_client_resolves_credentials_off_thread(
         assert default_headers == (("originator", "codex_cli_rs"),)
         return codex_client
 
-    monkeypatch.setattr(registry, "resolve_codex_oauth_credentials", fake_resolve)
-    monkeypatch.setattr(registry, "get_codex_oauth_client", fake_client)
+    monkeypatch.setattr(
+        registry_module, "resolve_codex_oauth_credentials", fake_resolve
+    )
+    monkeypatch.setattr(registry_module, "get_codex_oauth_client", fake_client)
 
-    client = await registry.aclient_for_model_config(
+    client = await registry_module.aclient_for_model_config(
         "openai",
         ModelConfig(
             model="gpt-5.5",
@@ -117,7 +233,7 @@ async def test_async_codex_oauth_client_resolves_credentials_off_thread(
 
 
 def test_codex_oauth_uses_responses_backend() -> None:
-    backend = registry.backend_for_provider(
+    backend = registry_module.backend_for_provider(
         "openai",
         cast(ProviderClient, object()),
         ModelConfig(

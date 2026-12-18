@@ -177,6 +177,35 @@ def test_summary_settings_accept_nested_model_config() -> None:
     assert settings.MODEL_CONFIG.thinking_budget_tokens == 1024
 
 
+@pytest.mark.parametrize(("short_cap", "long_cap"), [(2001, 2000), (1000, 2001)])
+def test_summary_caps_cannot_exceed_model_config_ceiling(
+    short_cap: int, long_cap: int
+) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="must not exceed"):
+        SummarySettings(
+            MODEL_CONFIG=ConfiguredModelSettings(
+                model="gpt-5.4-mini", transport="openai", max_output_tokens=2000
+            ),
+            MAX_TOKENS_SHORT=short_cap,
+            MAX_TOKENS_LONG=long_cap,
+        )
+
+
+def test_summary_caps_at_or_under_model_config_ceiling_are_accepted() -> None:
+    settings = SummarySettings(
+        MODEL_CONFIG=ConfiguredModelSettings(
+            model="gpt-5.4-mini", transport="openai", max_output_tokens=2000
+        ),
+        MAX_TOKENS_SHORT=1000,
+        MAX_TOKENS_LONG=2000,
+    )
+
+    assert settings.MAX_TOKENS_SHORT == 1000
+    assert settings.MAX_TOKENS_LONG == 2000
+
+
 def test_resolve_model_config_reads_override_env_and_provider_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -271,11 +300,69 @@ def test_legacy_prefixed_model_strings_are_normalized() -> None:
     assert configured.model == "claude-haiku-4-5"
 
 
+@pytest.mark.parametrize("transport", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "implicit"])
+def test_matching_model_prefix_is_stripped_with_or_without_transport(
+    transport: str, explicit: bool
+) -> None:
+    model = f"{transport}/namespace-model"
+    fields = {"model": model}
+    if explicit:
+        fields["transport"] = transport
+    configured = ConfiguredModelSettings.model_validate({**fields, "fallback": fields})
+    resolved = resolve_model_config(configured)
+
+    expected = "namespace-model"
+    assert configured.fallback is not None
+    assert resolved.fallback is not None
+    for config in (configured, configured.fallback, resolved, resolved.fallback):
+        assert config.transport == transport
+        assert config.model == expected
+
+
+@pytest.mark.parametrize("model", ["codex/text", "openai/text", "other/text"])
+def test_mismatched_prefix_does_not_override_transport(model: str) -> None:
+    fields = {"model": model, "transport": "anthropic"}
+    configured = ConfiguredModelSettings.model_validate({**fields, "fallback": fields})
+    resolved = resolve_model_config(configured)
+    assert resolved.fallback is not None
+    for config in (resolved, resolved.fallback):
+        assert config.transport == "anthropic"
+        assert config.model == model
+        assert config.auth_mode == "api_key"
+
+
+@pytest.mark.parametrize("alias", ["codex", "openai-codex"])
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "dict"])
+def test_codex_shorthand_preserves_overrides(alias: str, typed: bool) -> None:
+    overrides = ModelOverrideSettings(
+        codex_auth_path="synthetic-only",
+        codex_refresh_timeout_seconds=7.0,
+        base_url="https://example.invalid/v1",
+    )
+    fields = {
+        "model": f"{alias}/gpt-5.5",
+        "overrides": overrides if typed else overrides.model_dump(exclude_unset=True),
+    }
+    configured = ConfiguredModelSettings.model_validate(
+        {**fields, "transport": "openai", "fallback": fields}
+    )
+    resolved = resolve_model_config(configured)
+
+    assert overrides.auth_mode == "api_key"
+    assert resolved.fallback is not None
+    for config in (resolved, resolved.fallback):
+        assert config.model == "gpt-5.5"
+        assert config.transport == "openai"
+        assert config.auth_mode == "codex_oauth"
+        assert config.codex_auth_path == overrides.codex_auth_path
+        assert config.codex_refresh_timeout_seconds == 7.0
+        assert config.base_url == overrides.base_url
+
+
 def test_openai_codex_prefixed_model_enables_codex_oauth() -> None:
     config = ModelConfig.model_validate({"model": "openai-codex/gpt-5.5"})
-    configured = ConfiguredModelSettings.model_validate(
-        {"model": "codex/gpt-5.5-pro"}
-    )
+    configured = ConfiguredModelSettings.model_validate({"model": "codex/gpt-5.5-pro"})
 
     assert config.transport == "openai"
     assert config.model == "gpt-5.5"
@@ -380,9 +467,9 @@ def test_app_settings_explicit_vector_store_dimensions_warns_and_overrides() -> 
     messages = [
         str(w.message) for w in captured if issubclass(w.category, DeprecationWarning)
     ]
-    assert any(
-        "VECTOR_STORE_DIMENSIONS is deprecated" in m for m in messages
-    ), f"expected deprecation warning, got {messages!r}"
+    assert any("VECTOR_STORE_DIMENSIONS is deprecated" in m for m in messages), (
+        f"expected deprecation warning, got {messages!r}"
+    )
     assert settings.EMBEDDING.VECTOR_DIMENSIONS == 2048
     assert settings.VECTOR_STORE.DIMENSIONS == 2048, (
         "EMBEDDING.VECTOR_DIMENSIONS should always overwrite the operator-supplied "
@@ -693,4 +780,66 @@ def test_dialectic_settings_backfills_missing_levels(
     assert (
         settings.LEVELS["max"].MAX_TOOL_ITERATIONS
         == defaults["max"].MAX_TOOL_ITERATIONS
+    )
+
+
+def test_deriver_model_source_order_preserves_nested_oauth_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import config
+
+    monkeypatch.chdir(tmp_path)
+    _clear_deriver_env(monkeypatch)
+    monkeypatch.setattr(
+        config,
+        "TOML_CONFIG",
+        {
+            "deriver": {
+                "model_config": {
+                    "model": "codex/file",
+                    "overrides": {"codex_refresh_skew_seconds": 30},
+                }
+            }
+        },
+    )
+    env_name = "DERIVER_MODEL_CONFIG__MODEL"
+    assert config.DeriverSettings().MODEL_CONFIG.model == "file"
+    (tmp_path / "settings.env").write_text(f"{env_name}=codex/dotenv\n")
+    monkeypatch.setitem(config.DeriverSettings.model_config, "env_file", "settings.env")
+    assert config.DeriverSettings().MODEL_CONFIG.model == "dotenv"
+    monkeypatch.setenv(env_name, "codex/env")
+    env = config.DeriverSettings().MODEL_CONFIG
+    assert env.model == "env"
+    assert env.overrides.auth_mode == "codex_oauth"
+    assert env.overrides.codex_refresh_skew_seconds == 30
+    explicit = config.DeriverSettings(
+        MODEL_CONFIG=ConfiguredModelSettings(model="codex/init", transport="openai")
+    )
+    assert explicit.MODEL_CONFIG.model == "init"
+
+
+def test_organizer_does_not_inherit_other_roles_oauth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config import ExperimentalSettings, OrganizerSettings, settings
+    from src.organizer.run import model_reachable, organizer_model_enabled
+
+    monkeypatch.delenv("EXPERIMENTAL_AUTO_WORKSPACES_ENABLED", raising=False)
+    monkeypatch.setattr(settings.LLM, "OPENAI_API_KEY", None)
+    monkeypatch.setattr(settings.LLM, "ANTHROPIC_API_KEY", None)
+    monkeypatch.setattr(settings.ORGANIZER, "MODEL_ENABLED", False)
+    assert not ExperimentalSettings().AUTO_WORKSPACES_ENABLED
+    assert not organizer_model_enabled(None)
+    assert organizer_model_enabled({"organizer": {"model_enabled": True}})
+    assert not model_reachable(OrganizerSettings().MODEL_CONFIG)
+    pair = ConfiguredModelSettings.model_validate(
+        {
+            "transport": "anthropic",
+            "model": "primary",
+            "fallback": {"model": "codex/backup"},
+        }
+    )
+    assert not model_reachable(pair)
+    assert model_reachable(
+        ConfiguredModelSettings.model_validate({"model": "codex/primary"})
     )

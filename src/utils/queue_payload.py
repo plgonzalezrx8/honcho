@@ -1,9 +1,17 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from src.schemas import DreamType, ReconcilerType, ResolvedConfiguration
+
+# Queue mechanics, not task data: the deriver stores a per-work-unit transient
+# failure count under this key so a retry budget survives work-unit reclaim.
+# Every payload model below forbids extras, so anything that reads a raw
+# QueueItem.payload must strip this key before validating. Lives here rather
+# than in the deriver because both the writer (queue_manager) and the stripper
+# (consumer) need it, and queue_manager imports consumer.
+RETRY_ATTEMPTS_PAYLOAD_KEY = "_retry_attempts"
 
 
 class BasePayload(BaseModel):
@@ -73,6 +81,36 @@ class DreamPayload(BasePayload):
     rebuild: bool = False
 
 
+class ScopeBackfillPayload(BasePayload):
+    """Payload for scope backfill tasks (session added to a scope, DEV-1999).
+
+    workspace_name lives in the QueueItem's dedicated column, mirroring the
+    other task payloads.
+    """
+
+    task_type: Literal["scope_backfill"] = "scope_backfill"
+    scope_peer: str
+    session_name: str
+
+
+class ScopeRemovalPayload(BasePayload):
+    """Payload for scope removal reconciliation tasks (session removed from a scope)."""
+
+    task_type: Literal["scope_removal"] = "scope_removal"
+    scope_peer: str
+    session_name: str
+
+
+class OrganizePayload(BasePayload):
+    """Payload for organize tasks: refresh the suggestions about a workspace's imports.
+
+    workspace_name lives in the QueueItem's dedicated column; there is nothing
+    else to say: the organizer reads the workspace as it is when it runs.
+    """
+
+    task_type: Literal["organize"] = "organize"
+
+
 class DeletionPayload(BasePayload):
     """Payload for deletion tasks."""
 
@@ -86,6 +124,15 @@ class ReconcilerPayload(BasePayload):
 
     task_type: Literal["reconciler"] = "reconciler"
     reconciler_type: ReconcilerType
+    backfill_name: str | None = None
+
+    @model_validator(mode="after")
+    def _backfill_name_matches_type(self) -> "ReconcilerPayload":
+        if (self.reconciler_type == ReconcilerType.BACKFILL) != (
+            self.backfill_name is not None
+        ):
+            raise ValueError("backfill_name is required exactly for backfill tasks")
+        return self
 
 
 def create_webhook_payload(
@@ -122,6 +169,27 @@ def create_dream_payload(
         document_threshold=document_threshold,
         rebuild=rebuild,
     ).model_dump(mode="json", exclude_none=True)
+
+
+def create_scope_task_payload(
+    task_type: Literal["scope_backfill", "scope_removal"],
+    *,
+    scope_peer: str,
+    session_name: str,
+) -> dict[str, Any]:
+    """Create a scope backfill / removal payload."""
+    if task_type == "scope_backfill":
+        return ScopeBackfillPayload(
+            scope_peer=scope_peer, session_name=session_name
+        ).model_dump(mode="json", exclude_none=True)
+    return ScopeRemovalPayload(
+        scope_peer=scope_peer, session_name=session_name
+    ).model_dump(mode="json", exclude_none=True)
+
+
+def create_organize_payload() -> dict[str, Any]:
+    """Create an organize payload."""
+    return OrganizePayload().model_dump(mode="json", exclude_none=True)
 
 
 def create_deletion_payload(

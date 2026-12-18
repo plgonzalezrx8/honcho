@@ -89,9 +89,7 @@ def resolve_codex_oauth_credentials(
             + "Run Codex login so ~/.codex/auth.json exists, or configure "
             + "codex_auth_path."
         )
-        raise ValidationException(
-            message
-        )
+        raise ValidationException(message)
 
     with _auth_file_lock(path):
         payload = _read_auth_payload(path)
@@ -108,18 +106,15 @@ def resolve_codex_oauth_credentials(
                     "Codex OAuth access token is expiring and no refresh_token "
                     + "is present. Re-run Codex login."
                 )
-                raise ValidationException(
-                    message
-                )
+                raise ValidationException(message)
             refreshed = refresh_codex_access_token(
                 refresh_token,
                 timeout_seconds=refresh_timeout_seconds,
             )
-            tokens.update(refreshed)
-            payload["tokens"] = tokens
+            payload["tokens"].update(refreshed)
             payload["last_refresh"] = int(time.time())
             _write_auth_payload(path, payload)
-            access_token = tokens["access_token"]
+            access_token = refreshed["access_token"]
 
     resolved_base_url = (base_url or DEFAULT_CODEX_BASE_URL).strip().rstrip("/")
     return CodexOAuthCredentials(
@@ -136,45 +131,44 @@ def refresh_codex_access_token(
     timeout_seconds: float = 20.0,
 ) -> dict[str, str]:
     timeout = httpx.Timeout(max(5.0, float(timeout_seconds)))
-    with httpx.Client(timeout=timeout, headers={"Accept": "application/json"}) as client:
-        response = client.post(
-            CODEX_OAUTH_TOKEN_URL,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": CODEX_OAUTH_CLIENT_ID,
-            },
-        )
+    try:
+        with httpx.Client(
+            timeout=timeout, headers={"Accept": "application/json"}
+        ) as client:
+            response = client.post(
+                CODEX_OAUTH_TOKEN_URL,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": CODEX_OAUTH_CLIENT_ID,
+                },
+            )
+    except httpx.HTTPError:
+        response = None
+
+    # Raise outside the handlers: even a suppressed exception context can
+    # retain a token request or the raw response document.
+    if response is None:
+        raise ValidationException("Codex OAuth token refresh request failed")
 
     if response.status_code != 200:
-        message = f"Codex OAuth token refresh failed with status {response.status_code}."
-        try:
-            raw_body: Any = response.json()
-        except ValueError:
-            body = None
-        else:
-            body = cast(dict[str, Any], raw_body) if isinstance(raw_body, dict) else None
-        if isinstance(body, dict):
-            error = body.get("error")
-            if isinstance(error, dict):
-                error = cast(dict[str, Any], error)
-                detail = error.get("message") or error.get("code") or error.get("type")
-            else:
-                detail = body.get("error_description") or body.get("message") or error
-            if isinstance(detail, str) and detail.strip():
-                message = f"Codex OAuth token refresh failed: {detail.strip()}"
-        raise ValidationException(message)
+        # ValidationException is logged and returned to callers. Even provider
+        # error codes can contain credentials, so expose only the HTTP status.
+        raise ValidationException(
+            f"Codex OAuth token refresh failed with status {response.status_code}."
+        )
 
     try:
         raw_refresh_body: Any = response.json()
-    except ValueError as exc:
-        raise ValidationException("Codex OAuth token refresh returned invalid JSON") from exc
-    body = (
-        cast(dict[str, Any], raw_refresh_body)
-        if isinstance(raw_refresh_body, dict)
-        else {}
-    )
+    except ValueError:
+        raw_refresh_body = None
+    if not isinstance(raw_refresh_body, dict):
+        raise ValidationException("Codex OAuth token refresh returned invalid JSON")
+    body = cast(dict[str, Any], raw_refresh_body)
+
+    if body.get("error") is not None:
+        raise ValidationException("Codex OAuth token refresh returned an error")
 
     access_token = body.get("access_token")
     if not isinstance(access_token, str) or not access_token.strip():
@@ -183,11 +177,10 @@ def refresh_codex_access_token(
         )
 
     updated = {"access_token": access_token.strip()}
-    new_refresh = body.get("refresh_token")
-    if isinstance(new_refresh, str) and new_refresh.strip():
-        updated["refresh_token"] = new_refresh.strip()
-    else:
-        updated["refresh_token"] = refresh_token
+    new_refresh = body.get("refresh_token", refresh_token)
+    if not isinstance(new_refresh, str) or not new_refresh.strip():
+        raise ValidationException("Codex OAuth token refresh returned invalid rotation")
+    updated["refresh_token"] = new_refresh.strip()
     return updated
 
 
@@ -218,7 +211,9 @@ def _read_auth_payload(path: Path) -> dict[str, Any]:
     try:
         raw_payload: Any = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValidationException(f"Unable to read Codex OAuth credentials at {path}") from exc
+        raise ValidationException(
+            f"Unable to read Codex OAuth credentials at {path}"
+        ) from exc
     if not isinstance(raw_payload, dict):
         raise ValidationException(f"Codex OAuth credentials at {path} are invalid")
     return cast(dict[str, Any], raw_payload)
@@ -228,7 +223,9 @@ def _write_auth_payload(path: Path, payload: dict[str, Any]) -> None:
     try:
         path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     except OSError as exc:
-        raise ValidationException(f"Unable to update Codex OAuth credentials at {path}") from exc
+        raise ValidationException(
+            f"Unable to update Codex OAuth credentials at {path}"
+        ) from exc
 
 
 def _access_token_is_expiring(access_token: str, skew_seconds: int) -> bool:
@@ -251,7 +248,7 @@ def _decode_jwt_claims(token: str) -> dict[str, Any]:
 
 
 @contextmanager
-def _auth_file_lock(path: Path) -> Generator[None, None, None]:
+def _auth_file_lock(path: Path) -> Generator[None]:
     lock_path = path.with_name(f"{path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as lock_file:

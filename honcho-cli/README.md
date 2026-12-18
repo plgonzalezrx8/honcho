@@ -22,14 +22,40 @@ uv tool install honcho-cli
 ## Quick Start
 
 ```bash
-honcho init        # confirm/set apiKey + Honcho URL in ~/.honcho/config.json
-honcho doctor      # verify your config + connectivity
-honcho             # show banner + command list
+honcho init                 # confirm/set apiKey + Honcho URL in ~/.honcho/config.json
+honcho start --setup basic  # local stack: LLM provider key + Docker
+honcho doctor               # verify config + connectivity
+honcho install              # find your AI agents and add Honcho to them
+honcho                      # show banner + command list
 ```
 
-`honcho init` reads `apiKey` and `environmentUrl` from the top-level of `~/.honcho/config.json` (the same file other Honcho tools — plugins, host integrations — share). If both are present, it confirms them with you; if either is missing (or you decline), it prompts for the missing value(s) and writes them back. Host-specific entries under `hosts` are left untouched.
+`honcho init` writes `apiKey` and `environmentUrl` to the top-level of `~/.honcho/config.json` (the same file other Honcho tools — plugins, host integrations — share) so the CLI can call a Honcho server. If both are present, it confirms them with you; if either is missing (or you decline), it prompts and writes them back. Host-specific entries under `hosts` are left untouched. It does **not** set the LLM provider key the local deriver needs — that is `honcho start --setup` (or `LLM_*_API_KEY` in the environment).
 
 Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-s` flags or `HONCHO_*` env vars — not persisted as CLI defaults.
+
+### Local stack
+
+`honcho start --setup basic` runs a personal Honcho server on your machine (API, deriver, Postgres, Redis) via Docker. The wizard writes the LLM provider key into the profile `.env` — `honcho init` cannot do this; its `apiKey` is for calling a Honcho server, not for deriver/dialectic inference. You can also pass `LLM_OPENAI_API_KEY`, `LLM_ANTHROPIC_API_KEY`, or `LLM_GEMINI_API_KEY` in the environment and skip `--setup`. Stack files live under `~/.honcho/profiles/local/` and are not committed to a project.
+
+On first start, the CLI pulls `ghcr.io/plastic-labs/honcho:latest` and **pins that digest** in `profile.json`, then copies the image's `config.toml.example` to `config.toml` in the same directory. `honcho start` never overwrites `config.toml` after that — including when you re-pin the image. Delete the file yourself if you want a fresh copy from a new image.
+
+Pass `--setup basic` or `--setup advanced` for an interactive wizard that writes curated LLM/feature overrides into the profile `.env` (env wins over `config.toml`). TTY only; re-runnable. `basic` asks provider + chat model; `advanced` also covers embeddings, deriver/dialectic models, dreams, and snappy deriver flush. Everything else stays in `config.toml`.
+
+`honcho start` does **not** change `environmentUrl` in `~/.honcho/config.json` (that file is shared with plugins). To talk to the local stack for one command:
+
+```bash
+HONCHO_BASE_URL=http://127.0.0.1:8000 honcho workspace list
+```
+
+To make local the default, run `honcho init --base-url http://127.0.0.1:8000`.
+
+```bash
+honcho start --setup basic
+honcho start --setup advanced
+honcho status
+honcho stop            # keep data
+honcho stop --wipe     # also delete volumes
+```
 
 ## Commands
 
@@ -37,8 +63,12 @@ Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-
 
 | Command | Description |
 |---------|-------------|
-| `honcho init` | Confirm/set `apiKey` + `environmentUrl` in `~/.honcho/config.json` |
+| `honcho init` | Confirm/set `apiKey` + `environmentUrl` in `~/.honcho/config.json`. |
+| `honcho start` | Start a local Honcho stack (API, deriver, Postgres, Redis). Requires Docker and a cloud LLM key. `--setup basic` / `--setup advanced` runs an interactive config wizard (TTY only). Does not change `environmentUrl`. |
+| `honcho stop` | Stop the local stack. `--wipe` also deletes volumes. |
+| `honcho status` | Show every local stack (or `--profile` for one). |
 | `honcho doctor` | Health check: config, connectivity, workspace, peer, queue |
+| `honcho install` | Find the AI agents on this machine, show which already have Honcho, and pick which to add it to. Claude Code, Hermes, OpenClaw and Pi get their Honcho plugin and Codex the Honcho MCP server, each through the agent's own commands and the API key in `~/.honcho/config.json`. Other agents link to their setup guide; `honcho install grok-bot` copies a prompt to paste into a Grok Bot. `honcho install all` or `honcho install <id>...` skips the picker; `--list` only reports. |
 
 ### Workspaces
 
@@ -47,8 +77,10 @@ Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-
 | `honcho workspace list` | List accessible workspaces |
 | `honcho workspace create <id>` | Create or get a workspace |
 | `honcho workspace inspect` | Peers, sessions, config for a workspace |
+| `honcho workspace chat <query>` | Query the dialectic across all peers (optional `-s` / `--scope` / `--reasoning`) |
 | `honcho workspace search <query>` | Search messages across workspace |
 | `honcho workspace queue-status` | Deriver queue status (filter with `--observer` / `--sender`) |
+| `honcho workspace replay --from <id> --to <id>` | Copy a workspace by re-sending its messages, so the destination derives its own memory. `--to-url` / `--from-url` for another instance, `--num-sessions N` for the N most recently active sessions, `--dry-run` to preview |
 | `honcho workspace delete <id>` | Delete a workspace. Use `--dry-run` to preview, `--cascade` to also delete sessions, `--yes` to skip the confirm prompt |
 
 ### Peers
@@ -59,7 +91,7 @@ Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-
 | `honcho peer create <id>` | Create or get a peer |
 | `honcho peer inspect <id>` | Card, session count, recent conclusions |
 | `honcho peer card <id>` | Raw peer card content |
-| `honcho peer chat <query>` | Query the dialectic about a peer (peer via `-p` / `HONCHO_PEER_ID`) |
+| `honcho peer chat <query>` | Query the dialectic about a peer (peer via `-p` / `HONCHO_PEER_ID`; optional `--scope` / `--sessions`) |
 | `honcho peer representation <id>` | Formatted representation |
 | `honcho peer search <query>` | Search a peer's messages (peer via `-p` / `HONCHO_PEER_ID`) |
 | `honcho peer get-metadata <id>` / `set-metadata` | Metadata operations |
@@ -71,6 +103,7 @@ Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-
 | `honcho session list` | List sessions in the workspace (filter with `--peer/-p`) |
 | `honcho session create <id>` | Create or get a session (optionally `--peers` to add peers, `--metadata`) |
 | `honcho session inspect <id>` | Peers, message count, summaries, config |
+| `honcho session view <id>` | Transcript table (`--last N`, `--page N --size M`, `--all`, `--reverse`, `--ids`, `-p`) |
 | `honcho session context <id>` | What an agent would see |
 | `honcho session summaries <id>` | Short + long summaries |
 | `honcho session peers <id>` / `add-peers` / `remove-peers` | Peer management |
@@ -78,6 +111,17 @@ Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-
 | `honcho session representation <id>` | Peer representation in a session |
 | `honcho session get-metadata <id>` / `set-metadata` | Metadata operations |
 | `honcho session delete <id>` | Destructive; requires `--yes` |
+
+### Scopes
+
+| Command | Description |
+|---------|-------------|
+| `honcho scope list` | List scopes in the workspace |
+| `honcho scope create <name>` | Create or get a scope (`--sessions id,...` to add members, `--metadata`) |
+| `honcho scope inspect <name>` | Metadata, member sessions, backfill summary. Never creates a missing scope |
+| `honcho scope sessions <name>` | Member sessions, longest-standing first |
+| `honcho scope add-sessions <name> <ids...>` / `remove-session <name> <id>` | Membership; history backfills asynchronously |
+| `honcho scope status <name>` | Per-session backfill state — recall is complete once nothing is `pending` |
 
 ### Messages
 
@@ -95,6 +139,51 @@ Per-command scoping (workspace / peer / session) is handled via `-w` / `-p` / `-
 | `honcho conclusion search <query>` | Semantic search (filter with `--observer` / `--observed`) |
 | `honcho conclusion create` | Create a conclusion |
 | `honcho conclusion delete <id>` | Delete a conclusion |
+
+### Dreams (Representation History)
+
+| Command | Description |
+|---------|-------------|
+| `honcho dream list` | Dreams in the workspace, newest first (`-p` for dreams about one peer, `--observer` for one representation) |
+| `honcho dream inspect <id>` | What one dream changed: conclusions created (with what each was derived from), conclusions removed, and the peer card before and after |
+
+### Ingest (auto workspaces, experimental)
+
+Import a connector's export, review what it became, and fix it before anything is derived. Exclusions made before `ingest derive` apply to what is derived; after it, they only affect records released later.
+
+These commands are experimental: they may change or stop working without notice, and aren't ready for production use. They're off by default and run only with `HONCHO_EXPERIMENTAL=1` set; without it they exit 1 and say how to turn them on.
+
+```bash
+export HONCHO_EXPERIMENTAL=1
+honcho workspace create acme --auto
+honcho ingest import records.jsonl -w acme      # stored, not derived
+honcho ingest status -w acme                     # numbered people and sessions
+honcho ingest suggestions -w acme                # accounts that look like one person, with why
+honcho ingest suggestions accept 1 --reset -w acme   # accept one: reset and link,
+honcho ingest import records.jsonl -w acme       #   then import again
+honcho ingest link 1 2 --reset -w acme          # or link two people yourself: reset and link,
+honcho ingest import records.jsonl -w acme       #   then import again
+honcho ingest status -w acme                     # numbers change after a reset
+honcho peer exclude "Usage Stats" -w acme        # a bot the source didn't flag
+honcho session exclude 12 -w acme                # a noisy channel (a reset deletes sessions, so exclude after it)
+honcho ingest derive -w acme --watch
+```
+
+| Command | Description |
+|---------|-------------|
+| `honcho workspace create <id> --auto` | Create an auto workspace, which ingest writes to (only a new workspace can be made auto) |
+| `honcho ingest import <file>` | Import ingest records, one per line (`-` for stdin); not derived unless `--derive now` (`--derive auto`: not during the dry run, then as they arrive). Safe to run again: stored records come back as duplicates. During the dry run, a record sent again with a later `revised_at` replaces it, and a line `{"op": "delete", ...}` deletes one. Bot records no person replied to or mentioned the bot about are held back (`--bots interacted`, the default; `--bots all` imports them). `--check` validates every line and sends nothing, with no workspace or credentials needed |
+| `honcho ingest from [<source> ...]` | Run an installed connector and import what it reads, as `import` does (deriving later, holding back unanswered bot records per container). With no source, lists the installed ones; `honcho ingest from <source> --help` shows a source's own options. `--follow` (discord, github) catches up from the position saved in Honcho, then follows the source live until stopped, deriving `auto`; `--bot-window` sets how many minutes a bot record waits for a person (60). Connectors register under the `honcho.ingest_sources` entry point: see [Writing an Exporter](https://docs.honcho.dev/v3/contributing/experimental/ingest-exporters) |
+| `honcho ingest status` | Records by derivation state, tokens waiting, and the people and sessions the import created, numbered, most records first; and the sources connectors follow, with each one's last sync |
+| `honcho ingest derive` | Release every deferred record for derivation; `--watch` follows the queue until it finishes |
+| `honcho peer exclude/include <ref>` | Stop (or resume) deriving about an imported person: `observe_me` off. `<ref>` is a number from `ingest status`, an ID, or a display name |
+| `honcho session exclude/include <ref>` | Stop (or resume) deriving from an imported session; it is still summarized |
+| `honcho ingest reset` | Delete the imported sessions and their messages, to import again; people, exclusions and links stay. Asks first (`--yes` to skip) and waits for the deletion |
+| `honcho ingest link <ref> <ref>...` | Treat several imported people as one, from the next import on: every account of the others maps to the first (`--keep <peer-id>` keeps any peer). Nothing imported moves, so `--reset` resets the import first, finding the people before the reset so their numbers stay right |
+| `honcho ingest unlink <person> <account>` | Take a linked account back out (`<account>` = its ID, display name, or `SOURCE:ID`); `--reset` as for link |
+| `honcho ingest suggestions` | Refresh and list, numbered, the accounts that look like one person, with the evidence (the same email, "I'm X on GitHub", names only they share, linking their own work). Each has a label, the stage that made it and its confidence: `rules:high` ones can be accepted at a glance; `rules:low` ones need a look. `--no-refresh` lists without refreshing; `--only <label>`, `--status` filter. Run it after importing, before a reset |
+| `honcho ingest suggestions accept <n or label>...` | Accept suggestions: link each one's accounts, as `ingest link` does. A label, such as `rules:high`, takes every open one with it; `--keep` the peer to keep. `--reset` resets the import first, then import again |
+| `honcho ingest suggestions dismiss <n>...` | Dismiss suggestions; a refresh never brings them back |
 
 ### Config
 
@@ -156,6 +245,11 @@ Precedence (highest first): **flag → env var → config file → default**.
 | `HONCHO_PEER_ID` | `-p` / `--peer` | Peer scope |
 | `HONCHO_SESSION_ID` | `-s` / `--session` | Session scope |
 | `HONCHO_JSON` | `--json` | Force JSON output (`1` / `true`) |
+| `HONCHO_NO_UPDATE_CHECK` | — | Disable the once-a-day upgrade notice (`1` / `true`) |
+| `HONCHO_PROFILE` | `--profile` (start/stop/status) | Local stack profile (default: `local`) |
+| `HONCHO_FROM_URL` / `HONCHO_FROM_API_KEY` | `--from-url` (workspace replay); the key has no flag | Source instance, when it is not the configured one |
+| `HONCHO_TO_URL` / `HONCHO_TO_API_KEY` | `--to-url` (workspace replay); the key has no flag | Destination instance, when it is not the configured one |
+| `LLM_OPENAI_API_KEY` | — | Provider key for `honcho start` (also `LLM_ANTHROPIC_API_KEY`, `LLM_GEMINI_API_KEY`) |
 
 ```bash
 # Per-command flags

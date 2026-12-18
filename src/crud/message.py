@@ -1,22 +1,34 @@
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from logging import getLogger
 from typing import Any
 
 from nanoid import generate as generate_nanoid
-from sqlalchemy import ColumnElement, Select, and_, func, or_, select, text
+from sqlalchemy import ColumnElement, Select, TextClause, and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from src import models, schemas
 from src.config import settings
+from src.crud.lifecycle import live_message_row, live_session_peer_row
+from src.db import tenant_context
 from src.dependencies import tracked_db
 from src.embedding_client import embedding_client
 from src.telemetry.events import EmbeddingCallPurpose
 from src.utils.filter import apply_filter
-from src.utils.formatting import ILIKE_ESCAPE_CHAR, escape_ilike_pattern
+from src.utils.path_params import schema_from_path
+from src.utils.scopes import is_scope_peer_name
+from src.utils.search import (
+    bound_search_statement,
+    matching_messages,
+    message_text_condition,
+    search_db,
+)
 from src.utils.types import embedding_call_purpose
 from src.vector_store import get_external_vector_store
 
+from .peer import reject_scope_peers
 from .session import get_or_create_session
 
 logger = getLogger(__name__)
@@ -26,11 +38,12 @@ def _deduplicate_messages(
     messages: Sequence[models.Message], limit: int
 ) -> list[models.Message]:
     """Deduplicate messages by public_id, preserving input order."""
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     result: list[models.Message] = []
     for msg in messages:
-        if msg.public_id not in seen:
-            seen.add(msg.public_id)
+        identity = (msg.tenant_id, msg.public_id)
+        if identity not in seen:
+            seen.add(identity)
             result.append(msg)
             if len(result) >= limit:
                 break
@@ -79,13 +92,15 @@ async def get_peer_session_names(
         Distinct session names the peer has a matching membership record in.
     """
     stmt = (
-        select(models.session_peers_table.c.session_name)
-        .where(models.session_peers_table.c.workspace_name == workspace_name)
-        .where(models.session_peers_table.c.peer_name == peer_name)
+        select(models.SessionPeer.session_name)
+        .where(models.SessionPeer.tenant_id == models.scoped_tenant_id())
+        .where(models.SessionPeer.workspace_name == workspace_name)
+        .where(models.SessionPeer.peer_name == peer_name)
+        .where(live_session_peer_row())
         .distinct()
     )
     if active_only:
-        stmt = stmt.where(models.session_peers_table.c.left_at.is_(None))
+        stmt = stmt.where(models.SessionPeer.left_at.is_(None))
     result = await db.execute(stmt)
     return [row[0] for row in result.all()]
 
@@ -137,7 +152,8 @@ async def resolve_session_scope(
         # dialectic tools) don't, so enforce it at the boundary.
         if session_allowlist is not None and session_name not in session_allowlist:
             return None, True
-        return None, False
+        if observer is None or not is_scope_peer_name(observer):
+            return None, False
 
     if observer is None:
         if session_allowlist is None:
@@ -146,10 +162,20 @@ async def resolve_session_scope(
         return (allowed, False) if allowed else (None, True)
 
     if db is not None:
-        allowed = await get_peer_session_names(db, workspace_name, observer)
+        allowed = await get_peer_session_names(
+            db, workspace_name, observer, active_only=is_scope_peer_name(observer)
+        )
     else:
         async with tracked_db(f"{operation_name}.peer_scope", read_only=True) as own_db:
-            allowed = await get_peer_session_names(own_db, workspace_name, observer)
+            allowed = await get_peer_session_names(
+                own_db,
+                workspace_name,
+                observer,
+                active_only=is_scope_peer_name(observer),
+            )
+
+    if session_name:
+        return None, session_name not in allowed
 
     if session_allowlist is not None:
         scope = set(session_allowlist)
@@ -158,41 +184,139 @@ async def resolve_session_scope(
     return (allowed, False) if allowed else (None, True)
 
 
-def _apply_token_limit(
-    base_conditions: list[ColumnElement[Any]], token_limit: int
-) -> Select[tuple[models.Message]]:
-    """
-    Helper function to apply token limit logic to a message query.
+def observer_scope_clause(
+    workspace_name: str,
+    observer: str,
+    session_column: InstrumentedAttribute[str],
+) -> ColumnElement[bool]:
+    """Correlated EXISTS restricting ``session_column`` to the observer's sessions.
 
-    Creates a subquery that calculates running sum of tokens for most recent messages
-    and returns a select statement that joins with this subquery to limit results
-    based on token count.
+    The in-database equivalent of filtering on :func:`get_peer_session_names`.
+    Prefer it whenever the scope feeds a single SQL statement: a peer's
+    membership count is unbounded, and materializing the names turns each one
+    into its own bind parameter. The PostgreSQL wire protocol caps parameters
+    at 65535 per statement, so a peer in enough sessions produces a query the
+    driver cannot serialize at all — and the resulting error carries every
+    parameter in its text.
+
+    Ordinary peers retain historical membership visibility. The reserved scope
+    namespace requires active membership, including for message tools invoked
+    during scoped recall. A removed session must stop granting message access.
+    """
+    session_peers = models.session_peers_table
+    stmt = (
+        select(1)
+        .select_from(session_peers)
+        .where(live_session_peer_row())
+        .where(session_peers.c.tenant_id == models.scoped_tenant_id())
+        .where(session_peers.c.workspace_name == workspace_name)
+        .where(session_peers.c.peer_name == observer)
+        .where(session_peers.c.session_name == session_column)
+    )
+    if is_scope_peer_name(observer):
+        stmt = stmt.where(session_peers.c.left_at.is_(None))
+    return stmt.correlate_except(session_peers).exists()
+
+
+def resolve_session_scope_clauses(
+    workspace_name: str,
+    session_name: str | None,
+    session_allowlist: list[str] | None,
+    observer: str | None,
+    session_column: InstrumentedAttribute[str],
+) -> tuple[list[ColumnElement[bool]], bool]:
+    """SQL-side counterpart to :func:`resolve_session_scope`.
+
+    Returns ``(clauses, deny)``, where ``clauses`` are ANDed onto the caller's
+    statement and ``deny=True`` means return an empty result without querying.
+    Unlike :func:`resolve_session_scope` this touches no database and grows no
+    bind parameters with the observer's session count — the observer half
+    becomes a correlated EXISTS instead of an ``IN`` over fetched names.
+
+    Scoping matches :func:`resolve_session_scope` case for case, with one
+    deliberate difference: where that function returns ``deny=True`` because an
+    observer's membership (or its intersection with the allowlist) is empty,
+    this returns clauses that simply match no rows. Callers reach the same empty
+    result, at the cost of running one indexed query that returns nothing.
+
+    ``session_allowlist`` stays an ``IN`` clause: it is caller-supplied and
+    therefore bounded, so it carries none of the unbounded-growth risk.
 
     Args:
+        workspace_name: Name of the workspace
+        session_name: A single pinned session, if the caller named one. The
+            caller applies its own equality filter; this function only checks
+            the allowlist permits it.
+        session_allowlist: Optional session allowlist. ``None`` is
+            unrestricted; an empty list fails closed.
+        observer: When set, scope is limited to this peer's sessions
+        session_column: The session-name column to scope, e.g.
+            ``models.Message.session_name``
+    """
+    if session_name:
+        # Fail closed when the allowlist forbids the pinned session, matching
+        # `resolve_session_scope` — routes guard this too, but the dialectic
+        # tools reach CRUD directly, so enforce it at the boundary.
+        if session_allowlist is not None and session_name not in session_allowlist:
+            return [], True
+        if observer is None or not is_scope_peer_name(observer):
+            return [], False
+
+    clauses: list[ColumnElement[bool]] = []
+
+    if observer is not None:
+        clauses.append(observer_scope_clause(workspace_name, observer, session_column))
+
+    if session_allowlist is not None:
+        if not session_allowlist:
+            return [], True
+        clauses.append(session_column.in_(session_allowlist))
+
+    return clauses, False
+
+
+# Rows in one page of the backward walk in _ids_within_token_limit.
+TOKEN_WALK_PAGE_SIZE = 1000
+
+
+async def _ids_within_token_limit(
+    db: AsyncSession, base_conditions: list[ColumnElement[Any]], token_limit: int
+) -> list[int]:
+    """
+    Get the ids of the most recent messages whose token counts add up to at most
+    token_limit, newest first.
+
+    Reads (id, token_count) from ix_messages_session_tokens one page at a time,
+    newest first. Stops at the first message that does not fit, and does not use
+    older messages, also when they are smaller. Because token_count is not
+    negative, the running sum does not decrease.
+
+    Args:
+        db: Database session
         base_conditions: List of conditions to apply to the base query
         token_limit: Maximum number of tokens to include in the messages
 
     Returns:
-        Select statement with token limit applied
+        Message ids, newest first
     """
-    # Create a subquery that calculates running sum of tokens for most recent messages
-    token_subquery = (
-        select(
-            models.Message.id,
-            func.sum(models.Message.token_count)
-            .over(order_by=models.Message.id.desc())
-            .label("running_token_sum"),
-        )
-        .where(*base_conditions)
-        .subquery()
+    stmt = (
+        select(models.Message.id, models.Message.token_count)
+        .where(models.Message.tenant_id == models.scoped_tenant_id(), *base_conditions)
+        .order_by(models.Message.id.desc())
+        .limit(TOKEN_WALK_PAGE_SIZE)
     )
-
-    # Select Message objects where running sum doesn't exceed token_limit
-    return (
-        select(models.Message)
-        .join(token_subquery, models.Message.id == token_subquery.c.id)
-        .where(token_subquery.c.running_token_sum <= token_limit)
-    )
+    ids: list[int] = []
+    running_token_sum = 0
+    while True:
+        page = stmt.where(models.Message.id < ids[-1]) if ids else stmt
+        rows = (await db.execute(page)).all()
+        for message_id, token_count in rows:
+            running_token_sum += token_count
+            if running_token_sum > token_limit:
+                return ids
+            ids.append(message_id)
+        if len(rows) < TOKEN_WALK_PAGE_SIZE:
+            return ids
 
 
 async def _build_merged_snippets(
@@ -224,13 +348,15 @@ async def _build_merged_snippets(
     if not matched_messages:
         return []
 
-    session_matches: dict[str, list[models.Message]] = {}
+    session_matches: dict[tuple[str, str], list[models.Message]] = {}
     for msg in matched_messages:
-        session_matches.setdefault(msg.session_name, []).append(msg)
+        session_matches.setdefault((msg.tenant_id, msg.session_name), []).append(msg)
 
     # Build merged ranges per session, then issue a single batched query
-    session_ranges: dict[str, list[tuple[int, int, list[models.Message]]]] = {}
-    for sess_name, matches in session_matches.items():
+    session_ranges: dict[
+        tuple[str, str], list[tuple[int, int, list[models.Message]]]
+    ] = {}
+    for session_key, matches in session_matches.items():
         matches.sort(key=lambda m: m.seq_in_session)
 
         merged_ranges: list[tuple[int, int, list[models.Message]]] = []
@@ -248,11 +374,12 @@ async def _build_merged_snippets(
             else:
                 merged_ranges.append((start, end, [match]))
 
-        session_ranges[sess_name] = merged_ranges
+        session_ranges[session_key] = merged_ranges
 
     # One OR-of-ANDs predicate covers every (session, range) pair
     session_predicates = [
         and_(
+            models.Message.tenant_id == tenant_id,
             models.Message.session_name == sess_name,
             or_(
                 *(
@@ -261,29 +388,32 @@ async def _build_merged_snippets(
                 )
             ),
         )
-        for sess_name, merged_ranges in session_ranges.items()
+        for (tenant_id, sess_name), merged_ranges in session_ranges.items()
     ]
 
     context_stmt = (
         select(models.Message)
         .where(models.Message.workspace_name == workspace_name)
         .where(or_(*session_predicates))
+        .where(live_message_row())
         .order_by(
+            models.Message.tenant_id.asc(),
             models.Message.session_name.asc(),
             models.Message.seq_in_session.asc(),
         )
     )
 
+    await bound_search_statement(db)
     context_result = await db.execute(context_stmt)
-    by_session: dict[str, list[models.Message]] = {}
+    by_session: dict[tuple[str, str], list[models.Message]] = {}
     for msg in context_result.scalars().all():
-        by_session.setdefault(msg.session_name, []).append(msg)
+        by_session.setdefault((msg.tenant_id, msg.session_name), []).append(msg)
 
     snippets: list[
         tuple[list[models.Message], list[models.Message]]
     ] = []  # list of tuples, each containing query matches and context messages
-    for sess_name, merged_ranges in session_ranges.items():
-        all_context_messages = by_session.get(sess_name, [])
+    for session_key, merged_ranges in session_ranges.items():
+        all_context_messages = by_session.get(session_key, [])
         for start_seq, end_seq, range_matches in merged_ranges:
             context_messages = [
                 msg
@@ -295,39 +425,163 @@ async def _build_merged_snippets(
     return snippets
 
 
+def _ingest_lock(
+    workspace_name: str, session_name: str
+) -> tuple[TextClause, dict[str, str]]:
+    """The per-session advisory lock that serializes seq_in_session assignment."""
+    # region ai
+    # Advisory locks are database-wide, not RLS-scoped. Under MULTI_TENANT every
+    # tenant has a "default" workspace and session names are customer-chosen, so
+    # keying on (workspace, session) alone made unrelated tenants queue behind
+    # each other's ingests. The tenant joins the first key flag-on only: flag-off
+    # SQL is unchanged, so a self-host rolling deploy never has old and new pods
+    # locking different keys for the same session.
+    # endregion
+    if not settings.MULTI_TENANT:
+        return (
+            text(
+                "SELECT pg_advisory_xact_lock(hashtext(:workspace_name), hashtext(:session_name))"
+            ),
+            {"workspace_name": workspace_name, "session_name": session_name},
+        )
+    tenant = tenant_context.get()
+    if not tenant:
+        raise ValueError(
+            "message ingest requires a tenant when MULTI_TENANT is enabled"
+        )
+    return (
+        text(
+            "SELECT pg_advisory_xact_lock("
+            + "hashtext(:tenant || ':' || :workspace_name), hashtext(:session_name))"
+        ),
+        {
+            "tenant": tenant,
+            "workspace_name": workspace_name,
+            "session_name": session_name,
+        },
+    )
+
+
+@dataclass
+class CreateMessagesResult:
+    """Messages staged by ``create_messages``, and the work to run once committed."""
+
+    messages: list[models.Message]
+    session: models.Session
+    on_commit: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
+
+    async def post_commit(self) -> None:
+        """Run the deferred work. Call only after the transaction committed."""
+        if self.on_commit is not None:
+            await self.on_commit()
+
+
 async def create_messages(
     db: AsyncSession,
     messages: list[schemas.MessageCreate],
     workspace_name: str,
     session_name: str,
-) -> list[models.Message]:
+    *,
+    internal_metadata: Sequence[dict[str, Any]] | None = None,
+) -> CreateMessagesResult:
     """
     Bulk create messages for a session while maintaining order.
+
+    The session, its peers and the messages are staged in the caller's
+    transaction. The caller commits, then calls ``post_commit()`` on the result.
 
     Args:
         db: Database session
         messages: List of messages to create
         workspace_name: Name of the workspace
         session_name: Name of the session to create messages in
+        internal_metadata: Internal metadata for each message, in the same
+            order as ``messages``, written with the insert
 
     Returns:
-        List of created message objects
+        The created messages, flushed so their ids are assigned, the session
+        they were added to, and the session's deferred cache and event work
+
+    Raises:
+        ValidationException: If a message is authored by a scope peer
     """
-    # Get or create session with peers in messages list
-    peers = {message.peer_name: schemas.SessionPeerConfig() for message in messages}
-    await get_or_create_session(
+    # Scope peers are silent observers — they can never author messages. Keyed
+    # off name+flag so a legacy peer merely occupying the reserved namespace
+    # keeps ingesting. Must stay *before* get_or_create_session below: that call
+    # would create the scope peer and add it with a default SessionPeerConfig(),
+    # clobbering its observe_others=True/observe_me=False membership config.
+    await reject_scope_peers(
         db,
-        session=schemas.SessionCreate(name=session_name, peers=peers),
+        workspace_name,
+        (message.peer_name for message in messages),
+        action="Scope peers cannot author messages.",
+    )
+
+    # Get or create session with peers in messages list
+    peers = {
+        message.peer_name: schemas.SessionPeerConfigInput() for message in messages
+    }
+    session_result = await get_or_create_session(
+        db,
+        session=schema_from_path(
+            schemas.SessionCreate, "session_id", session_name, peers=peers
+        ),
         workspace_name=workspace_name,
     )
 
-    await db.execute(text("SET LOCAL lock_timeout = '5s'"))
-    await db.execute(
-        text(
-            "SELECT pg_advisory_xact_lock(hashtext(:workspace_name), hashtext(:session_name))"
-        ),
-        {"workspace_name": workspace_name, "session_name": session_name},
+    message_objects = await insert_messages_locked(
+        db,
+        messages,
+        workspace_name,
+        session_name,
+        internal_metadata=internal_metadata,
     )
+
+    # Flushed here so ids are assigned and an insert error surfaces from this
+    # function, not from the caller's commit.
+    await db.flush()
+
+    return CreateMessagesResult(
+        message_objects,
+        session=session_result.resource,
+        on_commit=session_result.post_commit,
+    )
+
+
+async def insert_messages_locked(
+    db: AsyncSession,
+    messages: list[schemas.MessageCreate],
+    workspace_name: str,
+    session_name: str,
+    *,
+    internal_metadata: Sequence[dict[str, Any]] | None = None,
+    embed: bool = True,
+) -> list[models.Message]:
+    """Insert messages at the end of a session under its sequence lock. Does not commit.
+
+    Takes the session's ``_ingest_lock`` for the rest of the transaction, assigns
+    ``seq_in_session`` in list order after the session's last message, and adds a
+    pending embedding row per chunk when embedding is on and ``embed`` is set.
+    The session and every author must already exist and be members.
+
+    Args:
+        db: Database session, in the transaction that will commit the messages
+        messages: Messages to insert, in order
+        workspace_name: Name of the workspace
+        session_name: Name of the session
+        internal_metadata: Internal metadata for each message, in the same
+            order as ``messages``, written with the insert
+        embed: Whether to add the pending embedding rows now. Ingest leaves them
+            out for records it defers, and adds them when they're released.
+
+    Returns:
+        The message objects, flushed or pending flush
+
+    Raises:
+        ValueError: If ``internal_metadata`` doesn't have one entry per message
+    """
+    await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+    await db.execute(*_ingest_lock(workspace_name, session_name))
 
     # Get the last sequence number on a session - uses (workspace_name, session_name, seq_in_session) index
     last_seq = (
@@ -343,6 +597,9 @@ async def create_messages(
         or 0
     )
 
+    if internal_metadata is not None and len(internal_metadata) != len(messages):
+        raise ValueError("internal_metadata must have one entry per message")
+
     # Create list of message objects (this will trigger the before_insert event)
     message_objects: list[models.Message] = []
     for offset, message in enumerate(messages, start=1):
@@ -357,44 +614,65 @@ async def create_messages(
             token_count=len(message.encoded_message),
             created_at=message.created_at,  # Use provided created_at if available
             seq_in_session=message_seq_in_session,
+            internal_metadata=(
+                dict(internal_metadata[offset - 1])
+                if internal_metadata is not None
+                else {}
+            ),
         )
         message_objects.append(message_obj)
 
     db.add_all(message_objects)
 
-    # If embedding is enabled, locally chunk the content and insert
-    # one pending MessageEmbedding row per chunk in chunk order. The actual
-    # embedding work is deferred to the reconciler
-    if settings.EMBED_MESSAGES:
-        id_resource_dict = {
-            message_obj.public_id: message_obj.content
-            for message_obj in message_objects
-            if message_obj.content and message_obj.content.strip()
-        }
-        if id_resource_dict:
-            chunks_by_id = embedding_client.prepare_chunks(id_resource_dict)
-            peer_by_id = {m.public_id: m.peer_name for m in message_objects}
-            pending_rows: list[models.MessageEmbedding] = []
-            for message_obj in message_objects:
-                chunks = chunks_by_id.get(message_obj.public_id, [])
-                for chunk_text in chunks:
-                    pending_rows.append(
-                        models.MessageEmbedding(
-                            content=chunk_text,
-                            message_id=message_obj.public_id,
-                            workspace_name=workspace_name,
-                            session_name=session_name,
-                            peer_name=peer_by_id[message_obj.public_id],
-                            sync_state="pending",
-                            embedding=None,
-                        )
-                    )
-            if pending_rows:
-                db.add_all(pending_rows)
-
-    await db.commit()
+    if embed:
+        add_pending_embeddings(
+            db,
+            workspace_name,
+            [
+                (m.public_id, m.content, session_name, m.peer_name)
+                for m in message_objects
+            ],
+        )
 
     return message_objects
+
+
+def add_pending_embeddings(
+    db: AsyncSession,
+    workspace_name: str,
+    messages: Sequence[tuple[str, str, str, str]],
+) -> None:
+    """Add a pending embedding row per chunk of each message, when embedding is on.
+
+    ``messages`` are ``(public_id, content, session_name, peer_name)``. The
+    content is chunked locally, in chunk order; the reconciler embeds the rows.
+    Does not flush or commit.
+    """
+    if not settings.EMBED_MESSAGES:
+        return
+    contents = {
+        public_id: content
+        for public_id, content, _, _ in messages
+        if content and content.strip()
+    }
+    if not contents:
+        return
+    chunks_by_id = embedding_client.prepare_chunks(contents)
+    db.add_all(
+        [
+            models.MessageEmbedding(
+                content=chunk_text,
+                message_id=public_id,
+                workspace_name=workspace_name,
+                session_name=session_name,
+                peer_name=peer_name,
+                sync_state="pending",
+                embedding=None,
+            )
+            for public_id, _, session_name, peer_name in messages
+            for chunk_text in chunks_by_id.get(public_id, [])
+        ]
+    )
 
 
 async def get_messages(
@@ -402,21 +680,17 @@ async def get_messages(
     session_name: str,
     reverse: bool | None = False,
     filters: dict[str, Any] | None = None,
-    token_limit: int | None = None,
     message_count_limit: int | None = None,
 ) -> Select[tuple[models.Message]]:
     """
-    Get messages from a session. If token_limit is provided, the n most recent messages
-    with token count adding up to the limit will be returned. If message_count_limit is provided,
-    the n most recent messages will be returned. If both are provided, message_count_limit will be
-    used.
+    Get messages from a session. If message_count_limit is provided, the n most
+    recent messages will be returned. For a token limit, use get_messages_id_range.
 
     Args:
         workspace_name: Name of the workspace
         session_name: Name of the session
         reverse: Whether to reverse the order of messages
         filters: Filter to apply to the messages
-        token_limit: Maximum number of tokens to include in the messages
         message_count_limit: Maximum number of messages to include
 
     Returns:
@@ -426,25 +700,16 @@ async def get_messages(
     base_conditions = [
         models.Message.workspace_name == workspace_name,
         models.Message.session_name == session_name,
+        live_message_row(),
     ]
 
-    # Apply message count limit first (takes precedence over token limit)
+    # Apply message count limit
     if message_count_limit is not None:
         stmt = select(models.Message).where(*base_conditions)
         stmt = apply_filter(stmt, models.Message, filters)
         # For message count limit, we want the most recent N messages
         # So we order by id desc to get most recent, then apply limit
         stmt = stmt.order_by(models.Message.id.desc()).limit(message_count_limit)
-
-        # Apply final ordering based on reverse parameter
-        if reverse:
-            stmt = stmt.order_by(models.Message.id.desc())
-        else:
-            stmt = stmt.order_by(models.Message.id.asc())
-    elif token_limit is not None:
-        # Apply token limit logic using helper function
-        stmt = _apply_token_limit(base_conditions, token_limit)
-        stmt = apply_filter(stmt, models.Message, filters)
 
         # Apply final ordering based on reverse parameter
         if reverse:
@@ -484,6 +749,8 @@ async def get_messages_id_range(
         session_name: Name of the session
         start_id: Primary key ID of the first message to return
         end_id: Primary key ID of the last message (exclusive)
+        token_limit: If set, return only the most recent messages whose token
+            counts add up to at most this limit
 
     Returns:
         List of messages
@@ -494,6 +761,7 @@ async def get_messages_id_range(
     base_conditions = [
         models.Message.workspace_name == workspace_name,
         models.Message.session_name == session_name,
+        live_message_row(),
     ]
     if end_id:
         base_conditions.append(
@@ -503,9 +771,20 @@ async def get_messages_id_range(
         base_conditions.append(models.Message.id >= start_id)
 
     if token_limit:
-        # Apply token limit logic using helper function
-        stmt = _apply_token_limit(base_conditions, token_limit)
-        stmt = stmt.order_by(models.Message.id)
+        ids = await _ids_within_token_limit(db, base_conditions, token_limit)
+        if not ids:
+            return []
+        # The ingest lock of the session gives each new message a higher id.
+        # Thus this range contains only the messages that the walk counted.
+        stmt = (
+            select(models.Message)
+            .where(
+                models.Message.tenant_id == models.scoped_tenant_id(),
+                *base_conditions,
+                models.Message.id.between(ids[-1], ids[0]),
+            )
+            .order_by(models.Message.id)
+        )
     else:
         stmt = select(models.Message).where(*base_conditions)
 
@@ -519,6 +798,8 @@ async def get_messages_by_seq_range(
     session_name: str,
     start_seq: int = 1,
     end_seq: int | None = None,
+    *,
+    limit: int | None = None,
 ) -> list[models.Message]:
     """
     Get messages from a session by seq_in_session range.
@@ -531,6 +812,7 @@ async def get_messages_by_seq_range(
         session_name: Name of the session
         start_seq: Sequence number of the first message to return (inclusive)
         end_seq: Sequence number of the last message to return (inclusive)
+        limit: At most this many messages, the first in sequence order
 
     Returns:
         List of messages ordered by seq_in_session
@@ -541,6 +823,7 @@ async def get_messages_by_seq_range(
     base_conditions = [
         models.Message.workspace_name == workspace_name,
         models.Message.session_name == session_name,
+        live_message_row(),
     ]
 
     if end_seq is not None:
@@ -558,6 +841,8 @@ async def get_messages_by_seq_range(
         .where(*base_conditions)
         .order_by(models.Message.seq_in_session.asc())
     )
+    if limit is not None:
+        stmt = stmt.limit(limit)
 
     result = await db.execute(stmt)
     return list(result.scalars().all())
@@ -601,6 +886,7 @@ async def get_message(
         .where(models.Message.workspace_name == workspace_name)
         .where(models.Message.session_name == session_name)
         .where(models.Message.public_id == message_id)
+        .where(live_message_row())
     )
     result = await db.execute(stmt)
     return result.scalar_one_or_none()
@@ -645,11 +931,16 @@ async def _search_messages_external(
     Multiple vector records can map to the same message (chunked embeddings),
     so we oversample from the vector store and deduplicate by message_id.
     """
+    if limit <= 0:
+        return []
+
     external_vector_store = get_external_vector_store()
     if external_vector_store is None:
         return []
 
-    namespace = external_vector_store.get_vector_namespace("message", workspace_name)
+    namespace = await external_vector_store.get_vector_namespace(
+        "message", workspace_name
+    )
 
     vector_filters: dict[str, Any] = {}
     if session_name:
@@ -700,6 +991,7 @@ async def _fetch_messages_by_ids(
         select(models.Message)
         .where(models.Message.public_id.in_(message_ids))
         .where(models.Message.workspace_name == workspace_name)
+        .where(live_message_row())
     )
     if after_date:
         fetch_stmt = fetch_stmt.where(models.Message.created_at >= after_date)
@@ -718,7 +1010,7 @@ async def _search_messages_pgvector(
     session_name: str | None,
     *,
     query_embedding: list[float],
-    allowed_session_names: list[str] | None = None,
+    scope_clauses: Sequence[ColumnElement[bool]] = (),
     after_date: datetime | None = None,
     before_date: datetime | None = None,
     limit: int = 10,
@@ -733,12 +1025,17 @@ async def _search_messages_pgvector(
         select(models.Message)
         .join(
             models.MessageEmbedding,
-            models.Message.public_id == models.MessageEmbedding.message_id,
+            and_(
+                models.Message.tenant_id == models.MessageEmbedding.tenant_id,
+                models.Message.workspace_name == models.MessageEmbedding.workspace_name,
+                models.Message.public_id == models.MessageEmbedding.message_id,
+            ),
         )
         # Exclude pending rows that haven't been embedded yet: their NULL
         # distance sorts last and would pad the window with unranked messages.
         .where(models.MessageEmbedding.embedding.isnot(None))
         .where(models.MessageEmbedding.workspace_name == workspace_name)
+        .where(live_message_row())
         .order_by(models.MessageEmbedding.embedding.cosine_distance(query_embedding))
         .limit(limit * 2)
     )
@@ -747,10 +1044,7 @@ async def _search_messages_pgvector(
         match_stmt = match_stmt.where(
             models.MessageEmbedding.session_name == session_name
         )
-    elif allowed_session_names is not None:
-        match_stmt = match_stmt.where(
-            models.MessageEmbedding.session_name.in_(allowed_session_names)
-        )
+    match_stmt = match_stmt.where(*scope_clauses)
 
     if after_date:
         match_stmt = match_stmt.where(models.Message.created_at >= after_date)
@@ -786,21 +1080,23 @@ async def _semantic_search_messages(
     intersected with the allowlist (fail-closed: empty result on empty
     intersection).
     """
-    # db=None: the helper opens its own short-lived session only if it needs
-    # an observer lookup, so the external-store path below stays the first
-    # thing that happens when no observer scoping applies.
-    allowed_session_names, deny = await resolve_session_scope(
-        None,
-        workspace_name,
-        session_name,
-        session_allowlist,
-        observer,
-        operation_name=operation_name,
-    )
-    if deny:
-        return []
-
     if settings.VECTOR_STORE.TYPE != "pgvector" and settings.VECTOR_STORE.MIGRATED:
+        # External stores filter on attributes, not SQL, so they need the
+        # observer's sessions as a materialized name list. db=None: the helper
+        # opens its own short-lived session only if it needs an observer
+        # lookup, so the vector query stays the first thing that happens when
+        # no observer scoping applies.
+        allowed_session_names, deny = await resolve_session_scope(
+            None,
+            workspace_name,
+            session_name,
+            session_allowlist,
+            observer,
+            operation_name=operation_name,
+        )
+        if deny:
+            return []
+
         message_ids = await _search_messages_external(
             workspace_name,
             query_embedding,
@@ -829,13 +1125,23 @@ async def _semantic_search_messages(
             _expunge_snippets(db, snippets)
             return snippets
 
+    scope_clauses, deny = resolve_session_scope_clauses(
+        workspace_name,
+        session_name,
+        session_allowlist,
+        observer,
+        models.MessageEmbedding.session_name,
+    )
+    if deny:
+        return []
+
     async with tracked_db(operation_name, read_only=True) as db:
         snippets = await _search_messages_pgvector(
             db,
             workspace_name,
             session_name,
             query_embedding=query_embedding,
-            allowed_session_names=allowed_session_names,
+            scope_clauses=scope_clauses,
             after_date=after_date,
             before_date=before_date,
             limit=limit,
@@ -913,30 +1219,29 @@ async def _grep_messages_internal(
     text: str,
     limit: int = 10,
     context_window: int = 2,
-    allowed_session_names: list[str] | None = None,
+    scope_clauses: Sequence[ColumnElement[bool]] = (),
 ) -> list[tuple[list[models.Message], list[models.Message]]]:
     """Internal implementation of exact-text message search."""
-    # Build the base query with ILIKE for case-insensitive text search
-    escaped_text = escape_ilike_pattern(text)
-    match_stmt = (
-        select(models.Message)
-        .where(models.Message.workspace_name == workspace_name)
-        .where(
-            models.Message.content.ilike(f"%{escaped_text}%", escape=ILIKE_ESCAPE_CHAR)
-        )
-        .order_by(models.Message.created_at.desc())
-        .limit(limit)
+    match_stmt = select(models.Message).where(
+        models.Message.workspace_name == workspace_name,
+        live_message_row(),
     )
-
     if session_name:
         match_stmt = match_stmt.where(models.Message.session_name == session_name)
-    elif allowed_session_names is not None:
-        match_stmt = match_stmt.where(
-            models.Message.session_name.in_(allowed_session_names)
-        )
+    match_stmt = match_stmt.where(*scope_clauses)
 
-    result = await db.execute(match_stmt)
-    matched_messages = list(result.scalars().all())
+    if settings.MULTI_TENANT:
+        matched_messages = await matching_messages(
+            db, match_stmt, workspace_name, text, use_fts=False, limit=limit
+        )
+    else:
+        match_stmt = (
+            match_stmt.where(message_text_condition(text, use_fts=False))
+            .order_by(models.Message.created_at.desc())
+            .limit(limit)
+        )
+        await bound_search_statement(db)
+        matched_messages = list((await db.execute(match_stmt)).scalars().all())
 
     return await _build_merged_snippets(
         db, workspace_name, matched_messages, context_window
@@ -978,13 +1283,17 @@ async def grep_messages(
         List of tuples: (matched_messages, context_messages)
         Each snippet may contain multiple matches if they were close together.
     """
-    async with tracked_db("message.grep_messages", read_only=True) as db:
-        allowed_session_names, deny = await resolve_session_scope(
-            db, workspace_name, session_name, session_allowlist, observer
-        )
-        if deny:
-            return []
+    scope_clauses, deny = resolve_session_scope_clauses(
+        workspace_name,
+        session_name,
+        session_allowlist,
+        observer,
+        models.Message.session_name,
+    )
+    if deny:
+        return []
 
+    async with search_db("message.grep_messages") as db:
         snippets = await _grep_messages_internal(
             db,
             workspace_name,
@@ -992,7 +1301,7 @@ async def grep_messages(
             text,
             limit,
             context_window,
-            allowed_session_names=allowed_session_names,
+            scope_clauses=scope_clauses,
         )
         _expunge_snippets(db, snippets)
         return snippets
@@ -1033,18 +1342,23 @@ async def get_messages_by_date_range(
     Returns:
         List of messages within the date range
     """
-    allowed_session_names, deny = await resolve_session_scope(
-        db, workspace_name, session_name, session_allowlist, observer
+    scope_clauses, deny = resolve_session_scope_clauses(
+        workspace_name,
+        session_name,
+        session_allowlist,
+        observer,
+        models.Message.session_name,
     )
     if deny:
         return []
 
-    stmt = select(models.Message).where(models.Message.workspace_name == workspace_name)
+    stmt = select(models.Message).where(
+        models.Message.workspace_name == workspace_name, live_message_row()
+    )
 
     if session_name:
         stmt = stmt.where(models.Message.session_name == session_name)
-    elif allowed_session_names is not None:
-        stmt = stmt.where(models.Message.session_name.in_(allowed_session_names))
+    stmt = stmt.where(*scope_clauses)
     if after_date:
         stmt = stmt.where(models.Message.created_at >= after_date)
     if before_date:

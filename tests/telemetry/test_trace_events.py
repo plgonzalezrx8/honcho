@@ -8,7 +8,14 @@ from typing import Any
 import pytest
 
 from src.llm.backend import CompletionResult
-from src.llm.capture import CapturedLLMCall, build_captured_call
+from src.llm.capture import (
+    ROLE_CUSTOM_INSTRUCTIONS,
+    ROLE_REASONING,
+    CapturedLLMCall,
+    build_captured_call,
+    canonical_json,
+    compute_content_hash,
+)
 from src.telemetry import trace_session
 from src.telemetry.events.trace import LLMCallTracedEvent, TraceContentEvent
 
@@ -138,6 +145,7 @@ def trace_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeTraceEmitter]:
 def _captured(
     messages: list[dict[str, Any]], *, content: str = "answer", run: str = "r1"
 ) -> CapturedLLMCall:
+    from src.llm.messages import coerce_messages
     from src.llm.types import LLMTelemetryContext
 
     return build_captured_call(
@@ -154,7 +162,7 @@ def _captured(
         transport="anthropic",
         provider_label=None,
         model="claude-x",
-        messages=messages,
+        messages=coerce_messages(messages),
         tools=None,
         tool_choice=None,
         result=CompletionResult(content=content, finish_reason="stop"),
@@ -166,6 +174,45 @@ def _captured(
 
 
 class TestTraceExporter:
+    @pytest.mark.parametrize("max_bytes", [0, 64, 4096])
+    def test_reasoning_is_serialized_before_clipping(
+        self,
+        trace_on: _FakeTraceEmitter,
+        monkeypatch: pytest.MonkeyPatch,
+        max_bytes: int,
+    ):
+        from src.config import settings
+        from src.telemetry.trace_exporter import TraceExporter
+
+        monkeypatch.setattr(settings.TELEMETRY, "TRACE_MAX_BYTES", max_bytes)
+        call = _captured([])
+        reasoning = {"type": "reasoning.text", "text": "思考" * 100}
+        exporter = TraceExporter()
+        for detail in (reasoning, dict(reversed(list(reasoning.items())))):
+            call.reasoning_details = [detail]
+            exporter.export(call)
+
+        (content,) = [
+            e
+            for e in trace_on.events
+            if isinstance(e, TraceContentEvent) and e.role == ROLE_REASONING
+        ]
+        assert isinstance(content.content, str)
+        truncated = max_bytes == 64
+        if truncated:
+            assert len(content.content.encode("utf-8")) <= max_bytes
+            assert content.content.endswith("…[truncated]")
+        else:
+            assert content.content == canonical_json([reasoning])
+        assert content.content_hash == compute_content_hash(
+            ROLE_REASONING, content.content, None
+        )
+        traced = [e for e in trace_on.events if isinstance(e, LLMCallTracedEvent)]
+        assert len(traced) == 2
+        for event in traced:
+            assert event.output_reasoning_ref == content.content_hash
+            assert event.was_truncated is truncated
+
     def test_refs_match_emitted_content(self, trace_on: _FakeTraceEmitter):
         from src.telemetry.trace_exporter import TraceExporter
 
@@ -181,6 +228,34 @@ class TestTraceExporter:
         for ref in traced[0].input_message_refs:
             assert ref in emitted_hashes
         assert traced[0].output_content_ref in emitted_hashes
+
+    def test_custom_instructions_get_tenant_visible_ref(
+        self, trace_on: _FakeTraceEmitter
+    ):
+        from src.telemetry.trace_exporter import TraceExporter
+
+        call = _captured([{"role": "system", "content": "...German."}])
+        call.custom_instructions = "Always answer in German."
+        TraceExporter().export(call)
+
+        (traced,) = [e for e in trace_on.events if isinstance(e, LLMCallTracedEvent)]
+        (content,) = [
+            e
+            for e in trace_on.events
+            if isinstance(e, TraceContentEvent)
+            and e.content_hash == traced.custom_instructions_ref
+        ]
+        assert content.role == ROLE_CUSTOM_INSTRUCTIONS
+        assert content.content == "Always answer in German."
+        assert content.honcho_authored is False
+
+    def test_no_custom_instructions_no_ref(self, trace_on: _FakeTraceEmitter):
+        from src.telemetry.trace_exporter import TraceExporter
+
+        TraceExporter().export(_captured([{"role": "user", "content": "q"}]))
+
+        (traced,) = [e for e in trace_on.events if isinstance(e, LLMCallTracedEvent)]
+        assert traced.custom_instructions_ref is None
 
     def test_dedup_across_iterations(self, trace_on: _FakeTraceEmitter):
         from src.telemetry.trace_exporter import TraceExporter

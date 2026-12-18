@@ -115,7 +115,8 @@ class CodexResponsesBackend:
                 finish_reason=finish_reason or self._finish_reason(response) or "stop",
                 input_tokens=input_tokens or self._usage_input_tokens(usage),
                 output_tokens=output_tokens or self._usage_output_tokens(usage) or 0,
-                cache_read_tokens=cache_read_tokens or self._usage_cache_read_tokens(usage),
+                cache_read_tokens=cache_read_tokens
+                or self._usage_cache_read_tokens(usage),
             )
 
         result = self._normalize_response(
@@ -134,7 +135,7 @@ class CodexResponsesBackend:
                 completed_items=completed_items,
                 response_format=response_format,
                 model=model,
-                finish_reason=finish_reason or result.finish_reason,
+                finish_reason=finish_reason or result.finish_reason or "stop",
                 input_tokens=result.input_tokens or input_tokens,
                 output_tokens=result.output_tokens or output_tokens or 0,
                 cache_read_tokens=result.cache_read_input_tokens or cache_read_tokens,
@@ -171,11 +172,19 @@ class CodexResponsesBackend:
             extra_params=extra_params,
         )
 
-        finish_reason: str | None = None
+        def completed_tokens(response: Any) -> int | None:
+            if (
+                getattr(response, "status", None) != "completed"
+                or getattr(response, "error", None) is not None
+                or getattr(response, "incomplete_details", None) is not None
+            ):
+                raise RuntimeError("Codex response was not successful")
+            return self._usage_output_tokens(getattr(response, "usage", None))
+
+        completed = False
         output_tokens: int | None = None
-        saw_stream_signal = False
-        async with self._client.responses.stream(**params) as stream:
-            try:
+        try:
+            async with self._client.responses.stream(**params) as stream:
                 async for event in stream:
                     event_type = getattr(event, "type", "")
                     if event_type in {
@@ -184,68 +193,45 @@ class CodexResponsesBackend:
                     }:
                         delta = getattr(event, "delta", "")
                         if isinstance(delta, str) and delta:
-                            saw_stream_signal = True
                             yield StreamChunk(content=delta)
-                    elif event_type in {"response.completed", "response.incomplete"}:
-                        saw_stream_signal = True
-                        response = getattr(event, "response", None)
-                        finish_reason = self._finish_reason(response)
-                        output_tokens = self._usage_output_tokens(
-                            getattr(response, "usage", None)
+                    elif event_type in {
+                        "error",
+                        "response.error",
+                        "response.failed",
+                        "response.incomplete",
+                        "response.cancelled",
+                    }:
+                        raise RuntimeError("Codex stream failed")
+                    elif event_type == "response.completed":
+                        output_tokens = completed_tokens(
+                            getattr(event, "response", None)
                         )
-            except TypeError as exc:
-                if (
-                    not self._is_codex_null_output_parse_error(exc)
-                    or not saw_stream_signal
-                ):
-                    raise
-                logger.info(
-                    "Codex Responses stream final parse failed with null output; ending stream with collected deltas"
-                )
+                        completed = True
 
-            if output_tokens is None:
-                try:
-                    final_response = await stream.get_final_response()
-                    output_tokens = self._usage_output_tokens(
-                        getattr(final_response, "usage", None)
-                    )
-                    finish_reason = finish_reason or self._finish_reason(final_response)
-                except OpenAIError as exc:
-                    logger.debug(
-                        "Codex Responses stream final usage failed with OpenAI error: %s",
-                        exc,
-                        exc_info=True,
-                    )
-                except httpx.RequestError as exc:
-                    logger.debug(
-                        "Codex Responses stream final usage failed with request error: %s",
-                        exc,
-                        exc_info=True,
-                    )
-                except httpx.HTTPError as exc:
-                    logger.debug(
-                        "Codex Responses stream final usage failed with HTTP error: %s",
-                        exc,
-                        exc_info=True,
-                    )
-                except RuntimeError as exc:
-                    logger.debug(
-                        "Codex Responses stream final usage failed during stream finalization: %s",
-                        exc,
-                        exc_info=True,
-                    )
-                except TypeError as exc:
-                    if not self._is_codex_null_output_parse_error(exc):
-                        raise
-                    logger.debug(
-                        "Codex Responses stream final usage failed with null output parse error",
-                        exc_info=True,
-                    )
+                # Deltas alone do not prove completion. Only usage is optional.
+                if not completed:
+                    raise RuntimeError("Codex stream ended without completion")
+                if output_tokens is None:
+                    try:
+                        final_response = await stream.get_final_response()
+                    except (OpenAIError, httpx.HTTPError, RuntimeError):
+                        logger.debug("Codex Responses final usage unavailable")
+                    except TypeError as exc:
+                        if not self._is_codex_null_output_parse_error(exc):
+                            raise
+                        logger.debug("Codex Responses final usage unavailable")
+                    else:
+                        output_tokens = completed_tokens(final_response)
+        except TypeError as exc:
+            if self._is_codex_null_output_parse_error(exc):
+                raise TypeError("Codex stream returned NoneType output") from None
+            raise TypeError("Invalid Codex stream response") from None
+        except (OpenAIError, httpx.HTTPError, RuntimeError, ValueError):
+            # Provider errors can contain credentials or request data.
+            raise RuntimeError("Codex stream did not complete successfully") from None
 
         yield StreamChunk(
-            is_done=True,
-            finish_reason=finish_reason or "stop",
-            output_tokens=output_tokens,
+            is_done=True, finish_reason="stop", output_tokens=output_tokens
         )
 
     def _build_params(
@@ -503,12 +489,16 @@ class CodexResponsesBackend:
         return sanitized
 
     @staticmethod
-    def _convert_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    def _convert_tools(
+        tools: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]] | None:
         if not tools:
             return None
         converted: list[dict[str, Any]] = []
         for item in tools:
-            if item.get("type") == "function" and isinstance(item.get("function"), dict):
+            if item.get("type") == "function" and isinstance(
+                item.get("function"), dict
+            ):
                 function = item["function"]
                 converted.append(
                     {
@@ -652,7 +642,7 @@ class CodexResponsesBackend:
                         details.append(sanitized)
                 continue
             detail: dict[str, Any] = {"type": "reasoning"}
-            for key in ("id", "summary", "content", "encrypted_content"):
+            for key in ("summary", "content", "encrypted_content"):
                 value = getattr(item, key, None)
                 if value is not None:
                     detail[key] = value
@@ -662,9 +652,7 @@ class CodexResponsesBackend:
     @staticmethod
     def _usage_input_tokens(usage: Any) -> int:
         return int(
-            getattr(usage, "input_tokens", 0)
-            or getattr(usage, "prompt_tokens", 0)
-            or 0
+            getattr(usage, "input_tokens", 0) or getattr(usage, "prompt_tokens", 0) or 0
         )
 
     @staticmethod

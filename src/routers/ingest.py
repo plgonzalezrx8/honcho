@@ -1,0 +1,971 @@
+"""The ingest route: source records in, messages out, mapped and deduplicated.
+
+`POST /v3/workspaces/{workspace_id}/ingest` takes up to 100 records and answers
+one outcome per record. The write runs in src/crud/ingest.py; this module
+authorizes it, retries it on transient lock failures, and does the post-commit
+work the message route does (events, metrics, immediate embedding), then queues
+the new records' derivation (src/deriver/ingest_enqueue.py).
+
+`POST /v3/workspaces/{workspace_id}/ingest/derive` releases records ingested with
+`derive: "later"` and queues them the same way.
+"""
+
+import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
+from functools import partial
+from typing import Any, TypeVar
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+)
+from fastapi_pagination.bases import AbstractParams
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src import models, schemas
+from src.cache.client import safe_cache_delete
+from src.config import settings
+from src.crud.ingest import (
+    IngestRaced,
+    after_commit,
+    count_deferred,
+    ingest_batch,
+    release_deferred,
+)
+from src.crud.ingest_decisions import decisions_query
+from src.crud.ingest_decisions import to_schema as decision_schema
+from src.crud.ingest_link import link_directly, reset_import, unlink_account
+from src.crud.ingest_status import (
+    get_ingest_status,
+    people_query,
+    require_auto_workspace,
+    require_auto_workspaces_enabled,
+    session_summaries,
+    sessions_query,
+)
+from src.crud.ingest_suggestions import (
+    accept_suggestion,
+    current_peers,
+    dismiss_suggestion,
+    excluded_subjects,
+    kept_peers,
+    suggestions_query,
+    to_schema,
+    undo_suggestion,
+)
+from src.crud.ingest_sync import (
+    forget_sync_state,
+    get_sync_state,
+    list_sync_states,
+    save_sync_state,
+)
+from src.crud.peer import peer_cache_key
+from src.crud.session import session_cache_key
+from src.dependencies import db, read_db
+from src.deriver.enqueue import insert_organize_task
+from src.deriver.ingest_enqueue import enqueue_session
+from src.dreamer.dream_scheduler import get_dream_scheduler
+from src.exceptions import ResourceNotFoundException
+from src.reconciler.embed_now import embed_task_gate
+from src.security import require_auth
+from src.telemetry import prometheus_metrics
+from src.telemetry.events import MessageCreatedEvent, emit
+from src.utils.pagination import (
+    CursorPage,
+    Page,
+    paginate_offset_or_cursor,
+    pagination_params,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/workspaces/{workspace_id}/ingest",
+    tags=["ingest"],
+    responses={
+        405: {
+            "model": schemas.ErrorResponse,
+            "description": "Auto workspaces are off on this server",
+        }
+    },
+)
+
+# Deadlock, serialization failure, lock not available (lock_timeout).
+_RETRYABLE_SQLSTATES = frozenset({"40P01", "40001", "55P03"})
+_ATTEMPTS = 3
+
+_T = TypeVar("_T")
+
+
+def _sqlstate(error: DBAPIError) -> str | None:
+    original = getattr(error, "orig", None)
+    return getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+
+
+async def _with_retries(
+    db: AsyncSession, workspace_name: str, write: Callable[[], Awaitable[_T]]
+) -> _T:
+    """Run a write transaction, retrying it whole on transient lock failures.
+
+    Raises:
+        HTTPException: 503 once the retries are spent; nothing was committed.
+    """
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            return await write()
+        except DBAPIError as error:
+            await db.rollback()
+            if _sqlstate(error) not in _RETRYABLE_SQLSTATES:
+                raise
+            reason = _sqlstate(error)
+        except IngestRaced:
+            await db.rollback()
+            reason = "a concurrent batch or reset changed what it read"
+        logger.info(
+            "Ingest attempt %d/%d in workspace %s hit contention (%s)",
+            attempt,
+            _ATTEMPTS,
+            workspace_name,
+            reason,
+        )
+    raise HTTPException(
+        status_code=503,
+        detail="Ingest could not finish because of lock contention; nothing was"
+        + " written. Resend the same request.",
+        headers={"Retry-After": "1"},
+    )
+
+
+async def _enqueue(
+    db: AsyncSession, workspace_name: str, session_names: Iterable[str]
+) -> set[str]:
+    """Queue the sessions' pending records now; return the sessions fully queued.
+
+    A session whose fence is held (another batch or a deletion on it) or whose
+    enqueue fails keeps its records `pending`, and the reconciler's sweep queues
+    them; the records' own transaction has committed either way.
+    """
+    queued: set[str] = set()
+    for session_name in sorted(set(session_names)):
+        try:
+            enqueued = await enqueue_session(db, workspace_name, session_name)
+        except Exception:
+            await db.rollback()
+            logger.exception(
+                "Couldn't enqueue ingested records for %s/%s; the sweep will",
+                workspace_name,
+                session_name,
+            )
+            continue
+        if not enqueued.skipped:
+            queued.add(session_name)
+    return queued
+
+
+def _record_outcomes(results: list[schemas.IngestRecordResult]) -> None:
+    counts = Counter((result.outcome, result.reason or "") for result in results)
+    for (outcome, reason), count in counts.items():
+        prometheus_metrics.record_ingest_records(
+            outcome=outcome, reason=reason, count=count
+        )
+
+
+async def _cancel_dreams(workspace_name: str, authors: set[str]) -> None:
+    """Cancel the authors' pending dreams: they're active again. Best-effort."""
+    scheduler = get_dream_scheduler()
+    if scheduler is None:
+        return
+    for peer_name in sorted(authors):
+        try:
+            await scheduler.cancel_dreams_for_observed(workspace_name, peer_name)
+        except Exception:
+            logger.exception(
+                "Couldn't cancel pending dreams for %s in %s", peer_name, workspace_name
+            )
+
+
+@router.post(
+    "",
+    response_model=schemas.IngestResponse,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {
+            "model": schemas.ErrorResponse,
+            "description": "The workspace isn't an auto workspace",
+        },
+        503: {
+            "model": schemas.ErrorResponse,
+            "description": "Contention outlasted the retries; nothing was written."
+            + " Resending the same batch is safe.",
+        },
+    },
+)
+async def ingest(
+    background_tasks: BackgroundTasks,
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    batch: schemas.IngestBatch = Body(..., description="The records to ingest"),
+    db: AsyncSession = db,
+) -> schemas.IngestResponse:
+    """Ingest source records as messages.
+
+    Honcho maps each record to a session and peers from its source context and
+    deduplicates it on its source identity (`source_id`, or a hash of its
+    content), so resending a batch is always safe. The response has one outcome
+    per record, in request order: `created`, `duplicate`, or `rejected` with a
+    reason. The workspace must be an auto workspace (created with `auto: true`).
+    Only workspace and admin keys may ingest: one batch can create sessions and
+    peers anywhere in the workspace.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    require_auto_workspaces_enabled()
+    outcome = await _with_retries(
+        db, workspace_id, lambda: ingest_batch(db, workspace_id, batch)
+    )
+
+    await after_commit(workspace_id, outcome)
+    await _cancel_dreams(workspace_id, outcome.authors)
+    queued: set[str] = set()
+    if outcome.derive == "now":
+        queued = await _enqueue(db, workspace_id, outcome.created_messages)
+    # Everything pending in a fully queued session is queued now, including a
+    # duplicate of a record this batch or an earlier one left pending.
+    results = [
+        result.model_copy(update={"derivation": "queued"})
+        if result.derivation == "pending" and result.session_id in queued
+        else result
+        for result in outcome.results
+    ]
+    if settings.METRICS.ENABLED:
+        _record_outcomes(results)
+
+    for session_name, message_ids in outcome.created_messages.items():
+        if settings.METRICS.ENABLED:
+            prometheus_metrics.record_messages_created(
+                count=len(message_ids), workspace_name=workspace_id
+            )
+        emit(
+            MessageCreatedEvent(
+                workspace_name=workspace_id,
+                session_name=session_name,
+                message_count=len(message_ids),
+                total_tokens=outcome.created_token_counts[session_name],
+                source="ingest",
+                last_message_id=message_ids[-1],
+            )
+        )
+        # Embed immediately so ingested messages are searchable within seconds;
+        # the reconciler is the fallback, as on the message route. Deferred
+        # messages have no embedding rows until they're released.
+        if settings.EMBED_MESSAGES and outcome.derive == "now":
+            embed_task_gate.try_schedule(background_tasks, message_ids)
+
+    return schemas.IngestResponse(records=results)
+
+
+@router.post(
+    "/derive",
+    response_model=schemas.IngestDeriveResponse,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        503: {
+            "model": schemas.ErrorResponse,
+            "description": "Contention outlasted the retries; nothing was released."
+            + " Calling again is safe.",
+        },
+    },
+)
+async def derive(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    db: AsyncSession = db,
+) -> schemas.IngestDeriveResponse:
+    """Derive records that were ingested with `derive: "later"`.
+
+    Each call releases up to 1,000 deferred records, a session at a time, and
+    queues their derivation. Call again until `remaining` is 0. Configuration
+    and observers are resolved when a record is queued, not when it was
+    ingested. Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    require_auto_workspaces_enabled()
+    released = await _with_retries(
+        db, workspace_id, lambda: release_deferred(db, workspace_id)
+    )
+    await _enqueue(db, workspace_id, released.sessions)
+    remaining = await count_deferred(db, workspace_id)
+    await db.commit()
+    return schemas.IngestDeriveResponse(pending=released.pending, remaining=remaining)
+
+
+@router.get(
+    "/status",
+    response_model=schemas.IngestStatus,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {"model": schemas.ErrorResponse, "description": "Not an auto workspace"},
+    },
+)
+async def status(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    db: AsyncSession = read_db,
+) -> schemas.IngestStatus:
+    """What the workspace's imports produced, for review before deriving.
+
+    Records by derivation state, the tokens still deferred, and how many people
+    and sessions the records map to, with how many of each are not modeled.
+    Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    workspace = await require_auto_workspace(db, workspace_id)
+    return await get_ingest_status(db, workspace)
+
+
+@router.get(
+    "/people",
+    response_model=Page[schemas.IngestPerson] | CursorPage[schemas.IngestPerson],
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {"model": schemas.ErrorResponse, "description": "Not an auto workspace"},
+    },
+)
+async def people(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    params: AbstractParams = Depends(pagination_params),
+    db: AsyncSession = read_db,
+):
+    """The peers created for imported accounts, most records first.
+
+    Each lists its accounts (source, ID and display name), how many records
+    they wrote, and whether the peer is modeled. Only workspace and admin keys
+    may call it.
+    Experimental: ingest may change or stop working without notice.
+
+    """
+    await require_auto_workspace(db, workspace_id)
+    # Rows, not entities: there is nothing to deduplicate, and the accounts
+    # column holds JSON, which can't be hashed.
+    return await paginate_offset_or_cursor(
+        db, people_query(workspace_id), params, unique=False
+    )
+
+
+@router.get(
+    "/sessions",
+    response_model=Page[schemas.IngestSessionSummary]
+    | CursorPage[schemas.IngestSessionSummary],
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {"model": schemas.ErrorResponse, "description": "Not an auto workspace"},
+    },
+)
+async def sessions(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    params: AbstractParams = Depends(pagination_params),
+    db: AsyncSession = read_db,
+):
+    """The sessions created for imported containers, most records first.
+
+    Each gives its container's display name and source, how many records it
+    holds, and whether reasoning is on for it. Only workspace and admin keys may
+    call it.
+    Experimental: ingest may change or stop working without notice.
+
+    """
+    workspace = await require_auto_workspace(db, workspace_id)
+    # Rows, not entities: there is nothing to deduplicate, and their JSON
+    # columns can't be hashed. `modeled` is resolved per row as the deriver
+    # resolves a session's reasoning setting.
+    return await paginate_offset_or_cursor(
+        db,
+        sessions_query(workspace_id),
+        params,
+        unique=False,
+        transformer=partial(session_summaries, workspace=workspace),
+    )
+
+
+_LINK_RESPONSES: dict[int | str, dict[str, Any]] = {
+    404: {"model": schemas.ErrorResponse, "description": "Workspace or peer not found"},
+    409: {
+        "model": schemas.ErrorResponse,
+        "description": "Not an auto workspace, or the people involved already have"
+        + " imported messages: reset the import first",
+    },
+    503: {
+        "model": schemas.ErrorResponse,
+        "description": "Contention outlasted the retries; nothing changed. Calling"
+        + " again is safe.",
+    },
+}
+
+
+@router.post(
+    "/link",
+    response_model=schemas.IngestLinkResult,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_LINK_RESPONSES,
+)
+async def link(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    body: schemas.IngestLink = Body(...),
+    db: AsyncSession = db,
+) -> schemas.IngestLinkResult:
+    """Link imported people into one.
+
+    Every account of the other people maps to the first from now on, so every
+    later import puts their records on one person. During the dry run, the
+    records already stored move too: the kept person becomes their author and
+    takes the merged people's places in sessions (`moved_records`,
+    `sessions`). Once the dry run has ended nothing already imported moves:
+    the people being merged must have no imported messages, so reset the
+    import (`POST /ingest/reset`), link, then import again. Either way,
+    nothing may have been derived about them. Logged in
+    `GET /ingest/decisions`. Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    result = await _with_retries(
+        db, workspace_id, lambda: link_directly(db, workspace_id, body.peers)
+    )
+    await db.commit()
+    for name in body.peers:
+        await safe_cache_delete(peer_cache_key(workspace_id, name))
+    for name in result.sessions:
+        await safe_cache_delete(session_cache_key(workspace_id, name))
+    return result
+
+
+@router.post(
+    "/unlink",
+    response_model=schemas.IngestUnlinkResult,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_LINK_RESPONSES,
+)
+async def unlink(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    body: schemas.IngestUnlink = Body(...),
+    db: AsyncSession = db,
+) -> schemas.IngestUnlinkResult:
+    """Take a linked account back out.
+
+    The account maps to the person it was linked from again. During the dry
+    run its stored records go back to that person, who rejoins their
+    sessions; once the dry run has ended, its records must not be imported
+    yet: reset the import first. Logged in `GET /ingest/decisions`. Only
+    workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    result = await _with_retries(
+        db,
+        workspace_id,
+        lambda: unlink_account(db, workspace_id, body.peer, body.account),
+    )
+    await db.commit()
+    for name in (body.peer, result.peer_id):
+        await safe_cache_delete(peer_cache_key(workspace_id, name))
+    for name in result.sessions:
+        await safe_cache_delete(session_cache_key(workspace_id, name))
+    return result
+
+
+@router.post(
+    "/reset",
+    response_model=schemas.IngestResetResponse,
+    status_code=202,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_LINK_RESPONSES,
+)
+async def reset(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    db: AsyncSession = db,
+) -> schemas.IngestResetResponse:
+    """Delete every session holding imported records, to import again.
+
+    Each session is marked inactive at once and deleted in the background, as
+    `DELETE /sessions/{id}` does, with its messages, memberships and ingest
+    records. People, their configuration and links stay; a session's own
+    configuration goes with it. `GET /ingest/status` counts only active
+    sessions, so it shows the reset straight away. Only workspace and admin
+    keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    sessions = await _with_retries(
+        db, workspace_id, lambda: reset_import(db, workspace_id)
+    )
+    await db.commit()
+    for name in sessions:
+        await safe_cache_delete(session_cache_key(workspace_id, name))
+    return schemas.IngestResetResponse(sessions=sessions)
+
+
+# ---------------------------------------------------------------------------
+# Sync states
+# ---------------------------------------------------------------------------
+
+_SYNC_RESPONSES: dict[int | str, dict[str, Any]] = {
+    404: {
+        "model": schemas.ErrorResponse,
+        "description": "Workspace not found, or no state saved for the source",
+    },
+    409: {
+        "model": schemas.ErrorResponse,
+        "description": "Not an auto workspace, or the state changed since the"
+        + " revision the connector read",
+    },
+}
+
+_SOURCE = Path(
+    ...,
+    max_length=64,
+    pattern=schemas.RESOURCE_NAME_PATTERN,
+    description="The source, e.g. `discord`",
+)
+_SOURCE_INSTANCE = Path(
+    ...,
+    max_length=128,
+    pattern=schemas.RESOURCE_NAME_PATTERN,
+    description="The server, team or account inside the source",
+)
+
+
+def _sync_state(state: models.IngestSyncState) -> schemas.IngestSyncState:
+    return schemas.IngestSyncState(
+        source=state.source,
+        source_instance=state.source_instance,
+        last_synced_at=state.last_synced_at,
+        last_record_at=state.last_record_at,
+        error=state.error,
+        position=state.position,
+        revision=state.revision,
+    )
+
+
+@router.get(
+    "/sync",
+    response_model=list[schemas.IngestSyncSource],
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SYNC_RESPONSES,
+)
+async def list_sync(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    db: AsyncSession = read_db,
+) -> list[schemas.IngestSyncSource]:
+    """The sources connectors follow in this workspace, with each one's last sync.
+
+    Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    return [
+        schemas.IngestSyncSource(
+            source=state.source,
+            source_instance=state.source_instance,
+            last_synced_at=state.last_synced_at,
+            last_record_at=state.last_record_at,
+            error=state.error,
+        )
+        for state in await list_sync_states(db, workspace_id)
+    ]
+
+
+@router.get(
+    "/sync/{source}/{source_instance}",
+    response_model=schemas.IngestSyncState,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SYNC_RESPONSES,
+)
+async def get_sync(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    source: str = _SOURCE,
+    source_instance: str = _SOURCE_INSTANCE,
+    db: AsyncSession = read_db,
+) -> schemas.IngestSyncState:
+    """Where the connector following a source has got to: its saved position.
+
+    A connector reads it when it starts, to carry on from there; 404 means read
+    the source from the start. Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    state = await get_sync_state(db, workspace_id, source, source_instance)
+    if state is None:
+        raise ResourceNotFoundException(
+            f"No sync state saved for {source}/{source_instance}"
+        )
+    return _sync_state(state)
+
+
+@router.put(
+    "/sync/{source}/{source_instance}",
+    response_model=schemas.IngestSyncState,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SYNC_RESPONSES,
+)
+async def save_sync(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    source: str = _SOURCE,
+    source_instance: str = _SOURCE_INSTANCE,
+    body: schemas.IngestSyncStateSave = Body(...),
+    db: AsyncSession = db,
+) -> schemas.IngestSyncState:
+    """Save where the connector following a source has got to.
+
+    Pass the `revision` you read to save only if nothing else has saved since:
+    a second runner on the same source, or a reset that forgot the state, makes
+    it a 409. The response has the new revision. Only workspace and admin keys
+    may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    require_auto_workspaces_enabled()
+    state = await save_sync_state(
+        db,
+        workspace_id,
+        source,
+        source_instance,
+        position=body.position,
+        expected_revision=body.revision,
+        last_record_at=body.last_record_at,
+        error=body.error,
+    )
+    return _sync_state(state)
+
+
+@router.delete(
+    "/sync/{source}/{source_instance}",
+    response_model=schemas.IngestSyncForgotten,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SYNC_RESPONSES,
+)
+async def forget_sync(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    source: str = _SOURCE,
+    source_instance: str = _SOURCE_INSTANCE,
+    db: AsyncSession = db,
+) -> schemas.IngestSyncForgotten:
+    """Forget a source's sync state, so its connector reads it from the start.
+
+    Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    return schemas.IngestSyncForgotten(
+        forgotten=await forget_sync_state(db, workspace_id, source, source_instance)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Suggested links
+# ---------------------------------------------------------------------------
+
+_SUGGESTION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    404: {
+        "model": schemas.ErrorResponse,
+        "description": "Workspace, suggestion, or its account or session not found",
+    },
+    409: {
+        "model": schemas.ErrorResponse,
+        "description": "Not an auto workspace; the suggestion was already decided the"
+        + " other way; the people have imported messages (reset the import first);"
+        + " or a bot's person holds other accounts too",
+    },
+    422: {
+        "model": schemas.ErrorResponse,
+        "description": "`keep` given for a suggestion that links no one",
+    },
+    503: _LINK_RESPONSES[503],
+}
+
+
+@router.post(
+    "/suggestions/refresh",
+    response_model=schemas.IngestSuggestionsRefresh,
+    status_code=202,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {"model": schemas.ErrorResponse, "description": "Not an auto workspace"},
+    },
+)
+async def refresh_suggestions(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    db: AsyncSession = db,
+) -> schemas.IngestSuggestionsRefresh:
+    """Queue a refresh of the suggested links between the workspace's accounts.
+
+    The refresh runs in the background and reads the imports as they are when
+    it runs: `GET /ingest/status` says `refreshing` until it's done. It adds new
+    suggestions and updates open ones; it never reopens one a person accepted or
+    dismissed. Run it after importing and before a reset: the evidence comes
+    from the imported records. Only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    queued = await insert_organize_task(db, workspace_id)
+    await db.commit()
+    return schemas.IngestSuggestionsRefresh(queued=queued)
+
+
+@router.get(
+    "/suggestions",
+    response_model=Page[schemas.IngestSuggestion]
+    | CursorPage[schemas.IngestSuggestion],
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {"model": schemas.ErrorResponse, "description": "Not an auto workspace"},
+    },
+)
+async def list_suggestions(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    status: str = Query(
+        "open",
+        pattern="^(open|applied|accepted|dismissed|all)$",
+        description="Only suggestions in this state, or `all`",
+    ),
+    confidence: str | None = Query(
+        None, pattern="^(high|low)$", description="Only `high` or only `low`"
+    ),
+    stage: str | None = Query(
+        None,
+        pattern="^(rules|model)$",
+        description="Only suggestions this stage made: `rules` or `model`",
+    ),
+    kind: str | None = Query(
+        None,
+        pattern="^(same_person|bot|noisy_session)$",
+        description="Only this kind: `same_person`, `bot` or `noisy_session`",
+    ),
+    params: AbstractParams = Depends(pagination_params),
+    db: AsyncSession = read_db,
+):
+    """What the organizer noticed about the imports, strongest first, with the evidence.
+
+    A `same_person` suggestion names two accounts that look like one person,
+    as they were when it was made, the person each maps to now (`linked` once
+    they're one), and the person accepting it would keep (`keeps`). A `bot`
+    one names an account that looks like a bot its source didn't flag, and a
+    `noisy_session` one a session whose records come mostly from bots
+    (`excluded` once they're no longer modeled). During the dry run the
+    organizer applies a `high` `same_person` suggestion on its own (`applied`)
+    unless the workspace's `organizer.apply` is false; nothing else changes
+    until a suggestion is accepted. The evidence can reveal that two accounts
+    are one person, so only workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    workspace = await require_auto_workspace(db, workspace_id)
+
+    async def resolve(
+        rows: list[models.IngestSuggestion],
+    ) -> list[schemas.IngestSuggestion]:
+        subjects = {a["subject"] for row in rows for a in row.accounts}
+        peers = await current_peers(db, workspace_id, subjects)
+        excluded = await excluded_subjects(db, workspace, rows)
+        keeps = await kept_peers(db, workspace_id, rows, peers)
+        return [to_schema(row, peers, excluded, keeps.get(row.id)) for row in rows]
+
+    return await paginate_offset_or_cursor(
+        db,
+        suggestions_query(
+            workspace_id,
+            status=None if status == "all" else status,
+            confidence=confidence,
+            stage=stage,
+            kind=kind,
+        ),
+        params,
+        transformer=resolve,
+    )
+
+
+@router.post(
+    "/suggestions/{suggestion_id}/accept",
+    response_model=schemas.IngestSuggestionAccepted,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SUGGESTION_RESPONSES,
+)
+async def accept(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    suggestion_id: str = Path(..., description="ID of the suggestion"),
+    body: schemas.IngestSuggestionAccept = Body(
+        default_factory=schemas.IngestSuggestionAccept
+    ),
+    db: AsyncSession = db,
+) -> schemas.IngestSuggestionAccepted:
+    """Accept a suggestion.
+
+    A `same_person` suggestion is `POST /ingest/link` for its two people,
+    keeping the one in its `keeps` (or `keep`): during the dry run their
+    stored records move, and after it the import must be reset first, as for
+    a link. Accepting a pair that is already one person just marks it
+    accepted, which is how a person confirms a suggestion the organizer
+    applied. A `bot` suggestion turns `observe_me` off
+    for the account's person, refused when that person holds other accounts
+    too; a `noisy_session` one turns reasoning off for the session. Both apply
+    to records derived from then on, as excluding them by hand does. Only
+    workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    row, link_result = await _with_retries(
+        db,
+        workspace_id,
+        lambda: accept_suggestion(db, workspace_id, suggestion_id, body.keep),
+    )
+    # Read again: a retry's rollback expired what was read before it.
+    workspace = await require_auto_workspace(db, workspace_id)
+    peers = await current_peers(db, workspace_id, [a["subject"] for a in row.accounts])
+    accepted = to_schema(row, peers, await excluded_subjects(db, workspace, [row]))
+    await db.commit()
+    if row.kind == "noisy_session":
+        await safe_cache_delete(session_cache_key(workspace_id, row.subject_key))
+    else:
+        touched = {*peers.values()}
+        if row.kind == "same_person":
+            touched.update(a["subject"] for a in row.accounts)
+        if link_result is not None:
+            touched.update((link_result.peer_id, *link_result.merged))
+            for name in link_result.sessions:
+                await safe_cache_delete(session_cache_key(workspace_id, name))
+        for name in touched:
+            await safe_cache_delete(peer_cache_key(workspace_id, name))
+    return schemas.IngestSuggestionAccepted(suggestion=accepted, link=link_result)
+
+
+@router.post(
+    "/suggestions/{suggestion_id}/dismiss",
+    response_model=schemas.IngestSuggestion,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SUGGESTION_RESPONSES,
+)
+async def dismiss(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    suggestion_id: str = Path(..., description="ID of the suggestion"),
+    db: AsyncSession = db,
+) -> schemas.IngestSuggestion:
+    """Dismiss a suggestion: nothing changes, and a refresh won't bring it back.
+
+    The organizer never applies a dismissed suggestion. One it already applied
+    is taken back with `POST /ingest/suggestions/{id}/undo` instead. Only
+    workspace and admin keys may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    row = await _with_retries(
+        db, workspace_id, lambda: dismiss_suggestion(db, workspace_id, suggestion_id)
+    )
+    # Read again: a retry's rollback expired what was read before it.
+    workspace = await require_auto_workspace(db, workspace_id)
+    peers = await current_peers(db, workspace_id, [a["subject"] for a in row.accounts])
+    dismissed = to_schema(row, peers, await excluded_subjects(db, workspace, [row]))
+    await db.commit()
+    return dismissed
+
+
+@router.post(
+    "/suggestions/{suggestion_id}/undo",
+    response_model=schemas.IngestSuggestionUndone,
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses=_SUGGESTION_RESPONSES,
+)
+async def undo(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    suggestion_id: str = Path(..., description="ID of the suggestion"),
+    db: AsyncSession = db,
+) -> schemas.IngestSuggestionUndone:
+    """Take back the link an applied or accepted `same_person` suggestion made.
+
+    Only during the dry run. Every account the link moved goes back to the
+    person it was on before, with its stored records and its places in
+    sessions; one unlinked by hand since stays where it is. The suggestion
+    becomes `dismissed`, so the organizer never applies it again.
+    Logged in `GET /ingest/decisions`. Only workspace and admin keys may call
+    it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+    row, unlinked = await _with_retries(
+        db, workspace_id, lambda: undo_suggestion(db, workspace_id, suggestion_id)
+    )
+    # Read again: a retry's rollback expired what was read before it.
+    workspace = await require_auto_workspace(db, workspace_id)
+    peers = await current_peers(db, workspace_id, [a["subject"] for a in row.accounts])
+    undone = to_schema(row, peers, await excluded_subjects(db, workspace, [row]))
+    await db.commit()
+    for name in {*peers.values(), *(u.peer_id for u in unlinked)}:
+        await safe_cache_delete(peer_cache_key(workspace_id, name))
+    for name in {s for u in unlinked for s in u.sessions}:
+        await safe_cache_delete(session_cache_key(workspace_id, name))
+    return schemas.IngestSuggestionUndone(suggestion=undone, unlinked=unlinked)
+
+
+@router.get(
+    "/decisions",
+    response_model=Page[schemas.IngestDecision] | CursorPage[schemas.IngestDecision],
+    dependencies=[Depends(require_auth(workspace_name="workspace_id"))],
+    responses={
+        404: {"model": schemas.ErrorResponse, "description": "Workspace not found"},
+        409: {"model": schemas.ErrorResponse, "description": "Not an auto workspace"},
+    },
+)
+async def list_decisions(
+    workspace_id: str = Path(..., description="ID of the workspace"),
+    peer_id: str | None = Query(
+        None,
+        max_length=512,
+        description="Only decisions about this person: kept, merged, or the"
+        + " person one of its accounts mapped to when decided",
+    ),
+    params: AbstractParams = Depends(pagination_params),
+    db: AsyncSession = read_db,
+):
+    """Who decided who is who, and why: the workspace's decision log, newest first.
+
+    Every suggestion the organizer applied, and every one a person accepted,
+    dismissed or undid, with the suggestion's evidence as it was then; and
+    every link and unlink a person made directly. Like the suggestions, it can
+    reveal that two accounts are one person, so only workspace and admin keys
+    may call it.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+    await require_auto_workspace(db, workspace_id)
+
+    async def resolve(
+        rows: list[models.IngestDecision],
+    ) -> list[schemas.IngestDecision]:
+        return [decision_schema(row) for row in rows]
+
+    return await paginate_offset_or_cursor(
+        db,
+        decisions_query(workspace_id, peer_name=peer_id),
+        params,
+        transformer=resolve,
+    )
