@@ -26,8 +26,11 @@ from src.llm.messages import ToolMessage
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "expected"), [(100, 100), (None, 42)])
 async def test_inner_call_resolves_codex_client_from_effective_config(
     monkeypatch: pytest.MonkeyPatch,
+    limit: int | None,
+    expected: int,
 ) -> None:
     codex_client = object()
     codex_backend = object()
@@ -52,7 +55,7 @@ async def test_inner_call_resolves_codex_client_from_effective_config(
 
     async def fake_execute_completion(*args: Any, **kwargs: Any) -> CompletionResult:
         assert args[0] is codex_backend
-        assert kwargs["max_tokens"] == 42
+        assert kwargs["max_tokens"] == expected
         return CompletionResult(content="ok", input_tokens=1, output_tokens=1)
 
     monkeypatch.setattr(executor, "aclient_for_model_config", fake_client_for_config)
@@ -64,7 +67,7 @@ async def test_inner_call_resolves_codex_client_from_effective_config(
         "openai",
         "gpt-5.5",
         "hello",
-        max_tokens=100,
+        max_tokens=limit,
         selected_config=ModelConfig(
             model="gpt-5.5",
             transport="openai",
@@ -131,8 +134,9 @@ async def test_codex_reasoning_only_replays_to_codex(
 
 
 @pytest.mark.parametrize("attempt", [1, 2])
-async def test_selected_model_output_cap_precedes_call_default(
-    monkeypatch: pytest.MonkeyPatch, attempt: int
+@pytest.mark.parametrize("limit", [None, 8, 100])
+async def test_call_limit_overrides_selected_model_output_limit(
+    monkeypatch: pytest.MonkeyPatch, attempt: int, limit: int | None
 ) -> None:
     primary = runtime.resolve_runtime_model_config(
         ConfiguredModelSettings.model_validate(
@@ -159,12 +163,15 @@ async def test_selected_model_output_cap_precedes_call_default(
         "openai",
         selected.model,
         "ask",
-        max_tokens=100,
+        max_tokens=limit,
         selected_config=selected,
         client_override=MagicMock(),
     )
     assert complete.await_args is not None
-    assert complete.await_args.kwargs["max_tokens"] == (42 if attempt == 1 else 17)
+    configured = 42 if attempt == 1 else 17
+    assert complete.await_args.kwargs["max_tokens"] == (
+        configured if limit is None else limit
+    )
 
 
 def _configured_pair(primary: str, fallback: str | None) -> ConfiguredModelSettings:

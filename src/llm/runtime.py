@@ -23,6 +23,7 @@ from src.config import (
     ModelConfig,
     ModelTransport,
     resolve_model_config,
+    settings,
 )
 
 from .capture import (
@@ -274,8 +275,8 @@ def effective_config_for_call(
     (test-only callers passing provider+model directly) a minimal ModelConfig
     is synthesized.
 
-    The selected model's max_output_tokens takes precedence over the caller's
-    max_tokens for both the primary and fallback attempts.
+    The executor resolves max_tokens against this attempt's config before
+    sending the request and recording the trace.
     """
     if selected_config is None:
         return ModelConfig(
@@ -298,6 +299,14 @@ def effective_config_for_call(
     return selected_config.model_copy(update=updates)
 
 
+def effective_output_limit(max_tokens: int | None, config: ModelConfig) -> int:
+    """Resolve the request and trace limit after selecting the attempt's model."""
+    for limit in (max_tokens, config.max_output_tokens):
+        if type(limit) is int and limit > 0:
+            return limit
+    return settings.LLM.DEFAULT_MAX_TOKENS
+
+
 def effective_temperature(temperature: float | None) -> float | None:
     """Bump temperature from 0.0 → 0.2 on retry attempts for variety."""
     if temperature == 0.0 and current_attempt.get() > 1:
@@ -317,6 +326,7 @@ __all__ = [
     "aplan_attempt",
     "current_attempt",
     "effective_config_for_call",
+    "effective_output_limit",
     "effective_temperature",
     "plan_attempt",
     "resolve_backend_for_plan",

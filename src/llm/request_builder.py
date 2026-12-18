@@ -187,10 +187,6 @@ async def execute_completion(
     cache_policy: PromptCachePolicy | None = None,
     extra_params: dict[str, Any] | None = None,
 ) -> CompletionResult:
-    # Preserve 0 as an explicit "disable thinking" value (used by Gemini);
-    # only convert to None when the field is truly unset.
-    effective_max_tokens = config.max_output_tokens or max_tokens
-
     merged_extra_params = {
         **build_config_extra_params(config),
         **(extra_params or {}),
@@ -203,7 +199,7 @@ async def execute_completion(
         return await backend.complete(
             model=config.model,
             messages=messages,
-            max_tokens=effective_max_tokens,
+            max_tokens=max_tokens,
             temperature=config.temperature,
             stop=stop if stop is not None else config.stop_sequences,
             tools=tools,
@@ -211,7 +207,7 @@ async def execute_completion(
             response_format=response_format,
             thinking_budget_tokens=config.thinking_budget_tokens,
             thinking_effort=config.thinking_effort,
-            max_output_tokens=effective_max_tokens,
+            max_output_tokens=max_tokens,
             extra_params=merged_extra_params,
         )
     except Exception as exc:
@@ -234,8 +230,6 @@ async def execute_stream(
     cache_policy: PromptCachePolicy | None = None,
     extra_params: dict[str, Any] | None = None,
 ) -> AsyncIterator[StreamChunk]:
-    effective_max_tokens = config.max_output_tokens or max_tokens
-
     merged_extra_params = {
         **build_config_extra_params(config),
         **(extra_params or {}),
@@ -247,7 +241,7 @@ async def execute_stream(
     return backend.stream(
         model=config.model,
         messages=messages,
-        max_tokens=effective_max_tokens,
+        max_tokens=max_tokens,
         temperature=config.temperature,
         stop=stop if stop is not None else config.stop_sequences,
         tools=tools,
@@ -255,6 +249,6 @@ async def execute_stream(
         response_format=response_format,
         thinking_budget_tokens=config.thinking_budget_tokens,
         thinking_effort=config.thinking_effort,
-        max_output_tokens=effective_max_tokens,
+        max_output_tokens=max_tokens,
         extra_params=merged_extra_params,
     )

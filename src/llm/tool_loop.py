@@ -267,7 +267,7 @@ async def stream_final_response(
     *,
     winning_plan: AttemptPlan,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     conversation_messages: list[ChatMessage],
     response_model: type[BaseModel] | None,
     json_mode: bool,
@@ -459,7 +459,7 @@ async def _resolve_attempt_plan(
 async def execute_tool_loop(
     *,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     messages: Sequence[ChatMessage | Mapping[str, Any]] | None,
     tools: list[dict[str, Any]],
     tool_choice: str | dict[str, Any] | None,

@@ -62,7 +62,7 @@ async def honcho_llm_call(
     *,
     model_config: ModelConfig | ConfiguredModelSettings,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None = None,
     response_model: type[M],
     json_mode: bool = False,
     temperature: float | None = None,
@@ -97,7 +97,7 @@ async def honcho_llm_call(
     *,
     model_config: ModelConfig | ConfiguredModelSettings,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None = None,
     response_model: None = None,
     json_mode: bool = False,
     temperature: float | None = None,
@@ -132,7 +132,7 @@ async def honcho_llm_call(
     *,
     model_config: ModelConfig | ConfiguredModelSettings,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None = None,
     response_model: type[BaseModel] | None = None,
     json_mode: bool = False,
     temperature: float | None = None,
@@ -166,7 +166,7 @@ async def honcho_llm_call(
     *,
     model_config: ModelConfig | ConfiguredModelSettings,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None = None,
     response_model: type[BaseModel] | None = None,
     json_mode: bool = False,
     temperature: float | None = None,
@@ -199,6 +199,9 @@ async def honcho_llm_call(
     | StreamingResponseWithMetadata
 ):
     """Make an LLM call with retry, optional backup failover, and optional tool loop.
+
+    A positive `max_tokens` overrides both models' output limits. Otherwise
+    each attempt uses its own model setting or `LLM.DEFAULT_MAX_TOKENS`.
 
     Backup provider/model (if configured on the primary ModelConfig's
     `fallback`) is used on the final retry attempt, which is 3 by default.

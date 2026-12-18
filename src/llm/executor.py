@@ -43,7 +43,7 @@ from .request_builder import (
     execute_completion,
     execute_stream,
 )
-from .runtime import AttemptPlan, effective_config_for_call
+from .runtime import AttemptPlan, effective_config_for_call, effective_output_limit
 from .structured_output import StructuredOutputError, take_attempt_usage
 from .types import (
     HonchoLLMCallResponse,
@@ -337,7 +337,7 @@ async def honcho_llm_call_inner(
     provider: ModelTransport,
     model: str,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     response_model: type[M],
     json_mode: bool = False,
     temperature: float | None = None,
@@ -362,7 +362,7 @@ async def honcho_llm_call_inner(
     provider: ModelTransport,
     model: str,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     response_model: None = None,
     json_mode: bool = False,
     temperature: float | None = None,
@@ -387,7 +387,7 @@ async def honcho_llm_call_inner(
     provider: ModelTransport,
     model: str,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     response_model: type[BaseModel] | None = None,
     json_mode: bool = False,
     temperature: float | None = None,
@@ -411,7 +411,7 @@ async def honcho_llm_call_inner(
     provider: ModelTransport,
     model: str,
     prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     response_model: type[BaseModel] | None = None,
     json_mode: bool = False,
     temperature: float | None = None,
@@ -483,7 +483,7 @@ async def honcho_llm_call_inner(
         )
     else:
         backend = backend_for_provider(effective_config.transport, client)
-    effective_max_tokens = effective_config.max_output_tokens or max_tokens
+    effective_max_tokens = effective_output_limit(max_tokens, effective_config)
 
     # The history is rendered for this attempt's model, so a turn produced by
     # another transport (an earlier attempt's fallback) arrives in this
